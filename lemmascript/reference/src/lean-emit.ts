@@ -97,6 +97,9 @@ const LEAN_KEYWORDS = new Set([
   "variable", "axiom", "constant", "private", "protected", "noncomputable",
   "partial", "unsafe", "macro", "syntax", "by", "fun", "have", "show",
   "at", "from", "to", "deriving", "extends", "true", "false",
+  // Velvet command keywords also reserve otherwise ordinary TS identifiers.
+  "method", "returns", "given", "requires", "signals", "ensures", "prove_correct",
+  "invariant", "done_with",
 ]);
 
 // The return-value identifier for the method currently being emitted. Default
@@ -381,6 +384,11 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       if (e.elems.length === 0) return `#[]`;
       return `#[${e.elems.map(el => emitExpr(el)).join(", ")}]`;
     case "arrayRange": return `((Array.range ${emitExpr(e.length)}).map Int.ofNat)`;
+    case "seqDistinct": {
+      const s = emitExpr(e.expr);
+      const arg = (e.expr.kind === "binop" || e.expr.kind === "unop" || e.expr.kind === "implies" || e.expr.kind === "app" || e.expr.kind === "methodCall" || e.expr.kind === "if" || e.expr.kind === "let" || e.expr.kind === "match" || s.startsWith("-")) ? `(${s})` : s;
+      return `${arg}.toList.eraseDups.toArray`;
+    }
     case "tupleLiteral":
       return `(${e.elems.map(el => emitExpr(el)).join(", ")})`;
     case "tupleProj": {
@@ -607,9 +615,9 @@ function emitExpr(e: Expr, parentPrec?: number): string {
         }
       }
       const obj = emitExpr(e.obj);
-      if (e.field === "collectionSize") return `${obj}.size`;
       const wrap = e.obj.kind !== "var" && e.obj.kind !== "num" && e.obj.kind !== "bigint" && e.obj.kind !== "bool";
-      return wrap ? `(${obj}).${escapeName(e.field)}` : `${obj}.${escapeName(e.field)}`;
+      const field = e.field === "collectionSize" ? "size" : escapeName(e.field);
+      return wrap ? `(${obj}).${field}` : `${obj}.${field}`;
     }
 
     case "toNat": {

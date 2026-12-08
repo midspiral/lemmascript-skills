@@ -2,7 +2,7 @@
  * Dafny emitter — IR → Dafny text.
  */
 
-import type { Expr, Stmt, Decl, Module, MatchPattern } from "./ir.js";
+import type { Expr, Stmt, Decl, FnDef, FnDefByMethod, Module, MatchPattern } from "./ir.js";
 import { decimalNumberLiteral, exactIntegerLiteral, usesName, usesNameInDecl, usesNameInStmts } from "./ir.js";
 import type { Ty } from "./typedir.js";
 import { optAbsent } from "./typedir.js";
@@ -318,6 +318,7 @@ function emitExpr(e: Expr): string {
       return `[${e.elems.map(emitExpr).join(", ")}]`;
 
     case "arrayRange": needPreamble("CallbackIndices"); return `CallbackIndices(${emitExpr(e.length)})`;
+    case "seqDistinct": needPreamble("SeqDistinct"); return `SeqDistinct(${emitExpr(e.expr)})`;
     case "tupleLiteral": return `(${e.elems.map(emitExpr).join(", ")})`;
     case "tupleProj": return `${emitExpr(e.obj)}.${e.index}`;
 
@@ -970,6 +971,22 @@ function emitStmt(s: Stmt, indent: number): string {
 
 // ── Declaration emission ────────────────────────────────────
 
+/** Emit companion `<name>_ensures` lemma for a pure function's postconditions. */
+function emitEnsuresLemma(d: FnDef | FnDefByMethod): string[] {
+  if (d.ensures.length === 0) return [];
+  // Strip constraints like (==) from type params — ghost lemmas don't need them
+  const lemmaTP = d.typeParams.length > 0 ? `<${d.typeParams.map(t => t.replace(/\(.*\)/, "")).join(", ")}>` : "";
+  const lines = [
+    "",
+    `lemma ${escapeGeneratedName(`${d.name}${ENSURES_LEMMA_SUFFIX}`)}${lemmaTP}(${paramList(d.params)})`,
+  ];
+  for (const r of d.requires) lines.push(`  requires ${emitExpr(r)}`);
+  for (const e of d.ensures) lines.push(`  ensures ${emitExpr(e)}`);
+  lines.push(`{`);
+  lines.push(`}`);
+  return lines;
+}
+
 function emitDecl(d: Decl): string {
   _resultName = "res";  // default; methodHeader bumps it if a param is named `res`
   switch (d.kind) {
@@ -1024,17 +1041,7 @@ function emitDecl(d: Decl): string {
       lines.push(`{`);
       lines.push(emitPureExpr(d.body, 1));
       lines.push(`}`);
-      // Companion lemma for ensures (proof target for LLM)
-      if (d.ensures.length > 0) {
-        // Strip constraints like (==) from type params — ghost lemmas don't need them
-        const lemmaTP = d.typeParams.length > 0 ? `<${d.typeParams.map(t => t.replace(/\(.*\)/, '')).join(", ")}>` : "";
-        lines.push("");
-        lines.push(`lemma ${escapeGeneratedName(`${d.name}${ENSURES_LEMMA_SUFFIX}`)}${lemmaTP}(${paramList(d.params)})`);
-        for (const r of d.requires) lines.push(`  requires ${emitExpr(r)}`);
-        for (const e of d.ensures) lines.push(`  ensures ${emitExpr(e)}`);
-        lines.push(`{`);
-        lines.push(`}`);
-      }
+      lines.push(...emitEnsuresLemma(d));
       return lines.join("\n");
     }
 
@@ -1059,6 +1066,7 @@ function emitDecl(d: Decl): string {
       lines.push(`by method {`);
       lines.push(emitStmts(d.methodBody, 1));
       lines.push(`}`);
+      lines.push(...emitEnsuresLemma(d));
       return lines.join("\n");
     }
 
@@ -1732,6 +1740,20 @@ const PERM = `predicate Perm<T(==)>(a: seq<T>, b: seq<T>) { multiset(a) == multi
 
 const SET_FROM_SEQ = `function SetFromSeq<T(==)>(s: seq<T>): set<T> { set x | x in s }`;
 
+const SEQ_DISTINCT = `function SeqDistinct<T(==)>(s: seq<T>): seq<T>
+  ensures forall x | x in SeqDistinct(s) :: x in s
+  ensures forall x | x in s :: x in SeqDistinct(s)
+  ensures forall i, j :: 0 <= i < j < |SeqDistinct(s)| ==> SeqDistinct(s)[i] != SeqDistinct(s)[j]
+  ensures |SeqDistinct(s)| <= |s|
+  ensures |SeqDistinct(s)| == 0 <==> |s| == 0
+  decreases |s|
+{
+  if |s| == 0 then []
+  else
+    var init := SeqDistinct(s[..|s| - 1]);
+    if s[|s| - 1] in init then init else init + [s[|s| - 1]]
+}`;
+
 const SET_TO_SEQ = `method SetToSeq<T>(s: set<T>) returns (res: seq<T>)
   ensures forall x :: x in s <==> x in res
   ensures |res| == |s|
@@ -1813,6 +1835,7 @@ const PREAMBLE_CODE: [string, string | (() => string)][] = [
   ["SeqIntToReal", SEQ_INT_TO_REAL],
   ["Perm", PERM],
   ["SetFromSeq", SET_FROM_SEQ],
+  ["SeqDistinct", SEQ_DISTINCT],
 ];
 
 /**
