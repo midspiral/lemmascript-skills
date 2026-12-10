@@ -1,6 +1,6 @@
 # LemmaScript — Implementation Specification
 
-**Version:** 0.6.19
+**Version:** 0.6.20
 **Date:** December 2026
 
 Backend-specific details:
@@ -1458,11 +1458,20 @@ function and class method also includes its `body` as a `TStmt[]` after
 narrowing and autohavoc.
 
 The top-level `options` object is the effective config after file overrides. The
-`dafny` section carries `emittedNames`, the source-name → emitted-Dafny-name
-map from an in-memory Dafny emission (so consumers never re-derive mangling
-rules); if that emission fails, it degrades to `{ "error": … }` without failing
-the command. Backend-neutral otherwise; the file's `//@ backend` directive is
-reported as `backendDirective`.
+`dafny` section carries `emittedNames` (the source-name → emitted-Dafny-name
+map from an in-memory Dafny emission, so consumers never re-derive mangling
+rules). With `--axioms`, the `dafny` section also resolves active
+`dafny-preambles` includes and emits `genPath` / `dfyPath` (resolved companion
+paths respecting `proof-dir`), `genHash` (SHA-256 hex digest of the freshly
+emitted `.dfy.gen` text so external tools can detect stale artifacts),
+`verifyFlags` (the Dafny verifier flags matching `lsc check`), `axioms` (every
+active `{:axiom}` from emitted `extern`s and built-in preambles, with
+Dafny-level `kind`, `source`, `typeParams`, `params`, `returnType`, `returns`,
+and `requires`), and `unprobedAxioms` (line and file locations of any
+`{:axiom}` or `@Axiom` tokens inside user `dafny-preambles` overrides). If
+emission (or `--axioms` preamble resolution) fails, `dafny` degrades to
+`{ "error": … }` without failing the command. Backend-neutral otherwise; the
+file's `//@ backend` directive is reported as `backendDirective`.
 
 ### 7.6 Project configuration: `lemmascript.json`
 
@@ -1477,6 +1486,7 @@ it; absent means current behavior. Unknown keys and bad values are errors.
 | `proof-files` | source path → array of `.dfy` paths, relative to the config | `{}` | no (Dafny only) |
 | `string-semantics` | `unicode-scalar` \| `javascript-utf16` | `unicode-scalar` | yes (Dafny only) |
 | `dafny-library` | `stdlib` \| `local` | `stdlib` | yes (Dafny only) |
+| `dafny-preambles` | preamble key → `{ include?, inline? }` | `{}` | no (Dafny only) |
 | `run-log` | boolean | `true` | no (Dafny only) |
 | `unread-annotations` | `off` \| `warn` \| `error` | `warn` | yes |
 
@@ -1492,7 +1502,7 @@ and stops before generating Dafny.
 `dafny-library` selects standard-library
 or generated local helpers for `filter`, `every`, and `reduce`. UTF-16 requires an explicit
 `"dafny-library": "local"`; omitting it keeps the `stdlib` default and reports an incompatibility.
-Unicode-scalar strings support either library choice. `lsc config foo.ts` prints the config path, effective
+Unicode-scalar strings support either library choice. `dafny-preambles` overrides individual Dafny helper preambles by `PREAMBLE_CODE` identifier (via a `.dfy` `include` path relative to `lemmascript.json` and/or an `inline` snippet; see [DESIGN_PREAMBLES.md](DESIGN_PREAMBLES.md) and SPEC_DAFNY.md §4). `lsc config foo.ts` prints the config path, effective
 options, and resolved Dafny artifact directory; `lsc config` reports defaults
 from the current directory. `backend` is deliberately not a config option.
 
