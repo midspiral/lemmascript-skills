@@ -6,6 +6,7 @@
 import type { RawExpr, RawObjectEntry } from "./rawir.js";
 import { foldObjectLiteral, normalizeBigIntLiteral } from "./rawir.js";
 import { parseSpecType } from "./spec-type.js";
+import { decodeSpecStringEscape, isLineTerminatorCode } from "./spec-type-parser.js";
 
 export type Expr = RawExpr;
 
@@ -21,6 +22,9 @@ type Token =
   | { type: "result"; value: undefined };
 
 const MULTI_OPS = ["<==>", "==>", "===", "!==", "==", "!=", ">=", "<=", "&&", "||"];
+// Identifiers intercepted as literals, sentinels, or keywords by the spec parser
+// or resolver before lexical lookup (binding them would silently miscompile).
+const RESERVED_BINDERS = new Set(["true", "false", "null", "undefined", "new", "forall", "exists", "in"]);
 
 /** Numeric literals accepted in specs. BigInts are recognized first so their
  *  exact value never passes through Number; ordinary numbers additionally
@@ -52,21 +56,30 @@ function tokenize(input: string, spans?: { start: number; end: number }[]): Toke
       const quote = input[i];
       i++;
       let s = "";
-      while (i < input.length && input[i] !== quote) {
-        if (input[i] === "\\") {
-          // Standard escapes, where TS source, Dafny, and Lean all agree.
-          // The emitters re-escape on output, so the round trip is faithful.
-          const esc = input[i + 1];
-          const mapped = esc === "n" ? "\n" : esc === "r" ? "\r" : esc === "t" ? "\t"
-            : esc === "0" ? "\0" : esc === "\\" || esc === '"' || esc === "'" ? esc : null;
-          if (mapped === null) throw new Error(`Unsupported string escape '\\${esc}' at ${i} in: ${input}`);
-          s += mapped;
-          i += 2;
+      let closed = false;
+      while (i < input.length) {
+        const ch = input.charCodeAt(i);
+        if (isLineTerminatorCode(ch)) {
+          throw new Error(`Unescaped line terminator in string literal at ${i} in: ${input}`);
+        }
+        if (ch === 92) {
+          const decoded = decodeSpecStringEscape(input, i);
+          if (decoded.kind === "err") {
+            throw new Error(`${decoded.error} at ${i} in: ${input}`);
+          }
+          s += String.fromCodePoint(decoded.codePoint);
+          i = decoded.next;
+        } else if (input[i] === quote) {
+          i++;
+          closed = true;
+          break;
         } else {
           s += input[i++];
         }
       }
-      if (i < input.length) i++;
+      if (!closed) {
+        throw new Error(`Unterminated string literal at ${start} in: ${input}`);
+      }
       push({ type: "str", value: s });
       continue;
     }
@@ -133,6 +146,7 @@ class Parser {
   ) {}
 
   peek() { return this.tokens[this.pos]; }
+  peekAt(offset: number) { return this.tokens[this.pos + offset]; }
   advance() { return this.tokens[this.pos++]; }
   expect(type: string, value?: string) {
     const t = this.advance();
@@ -266,6 +280,23 @@ class Parser {
     return expr;
   }
 
+  private isNextQuantifierBinder(): boolean {
+    const t0 = this.peek();
+    const t1 = this.peekAt(1);
+    return t0?.type === "ident" && t1?.type === "punc" && (t1.value === "," || t1.value === ":");
+  }
+
+  private parseQuantifierBinder(): { var: string; varType: string } {
+    const v = this.expect("ident").value as string;
+    if (RESERVED_BINDERS.has(v)) throw new Error(`Invalid quantifier binder name '${v}'`);
+    let varType: string = "int";
+    if (this.match("punc", ":")) {
+      varType = this.expect("ident").value as string;
+    }
+    this.expect("punc", ",");
+    return { var: v, varType };
+  }
+
   parseAtom(): Expr {
     const t = this.peek();
     if (!t) throw new Error("Unexpected end of expression");
@@ -304,19 +335,24 @@ class Parser {
         const q = t.value as "forall" | "exists";
         this.advance();
         this.expect("punc", "(");
-        const v = this.expect("ident").value as string;
-        let varType: string = "int";
-        if (this.match("punc", ":")) {
-          const ty = this.expect("ident").value as string;
-          varType = ty;
-        }
-        this.expect("punc", ",");
+        const binders: { var: string; varType: string }[] = [];
+        const seen = new Set<string>();
+        do {
+          const b = this.parseQuantifierBinder();
+          if (seen.has(b.var)) throw new Error(`Duplicate quantifier binder '${b.var}'`);
+          seen.add(b.var);
+          binders.push(b);
+        } while (this.isNextQuantifierBinder());
         const outer = this.bound;
-        this.bound = new Set([...outer, v]);
+        this.bound = new Set([...outer, ...seen]);
         const body = this.parseIff();
         this.bound = outer;
         this.expect("punc", ")");
-        return { kind: q, var: v, varType, body };
+        let result: Expr = body;
+        for (let i = binders.length - 1; i >= 0; i--) {
+          result = { kind: q, var: binders[i].var, varType: binders[i].varType, body: result };
+        }
+        return result;
       }
       if (!this.bound.has(t.value)) this.onFreeVariable?.(t.value, this.pos);
       this.advance();

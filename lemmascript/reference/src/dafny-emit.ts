@@ -773,9 +773,11 @@ function emitExpr(e: Expr): string {
     case "toReal":
       return `(${emitExpr(e.expr)} as real)`;
 
+    case "checkedToNat":
+      return emitExpr(e.expr);
     case "checkedUnwrap": {
       const inner = emitExpr(e.expr);
-      const bare = e.expr.kind === "var" || e.expr.kind === "field" || e.expr.kind === "checkedUnwrap";
+      const bare = e.expr.kind === "var" || e.expr.kind === "field" || e.expr.kind === "index" || e.expr.kind === "checkedUnwrap";
       return bare ? `${inner}.value` : `(${inner}).value`;
     }
 
@@ -1342,6 +1344,7 @@ export function emitDafnyFile(
 ): string {
   // Programmatic callers share the CLI's compatibility checks.
   options = resolveOptions(options, tsFileName ?? "Dafny emission");
+  _resultName = "res";
   _useSafeSlice = options["safe-slice"];
   _stringSemantics = options["string-semantics"];
   _dafnyLibrary = options["dafny-library"];

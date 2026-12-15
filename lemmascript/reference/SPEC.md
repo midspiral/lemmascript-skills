@@ -76,12 +76,13 @@ mul      := unary (('*' | '/' | '%') unary)*
 unary    := '!' unary | '-' unary | postfix
 postfix  := atom ('.' ident | '[' expr ']' | '(' args ')')*
 atom     := NUMBER | BIGINT | STRING | IDENT | 'true' | 'false' | 'null' | 'undefined' | '\result'
-          | 'forall' '(' IDENT (':' TYPE)? ',' expr ')'
-          | 'exists' '(' IDENT (':' TYPE)? ',' expr ')'
+          | 'forall' '(' binder (',' binder)* ',' expr ')'
+          | 'exists' '(' binder (',' binder)* ',' expr ')'
           | 'perm' '(' expr ',' expr ')'        // permutation predicate (spec-only; Dafny backend)
           | '(' expr ')'
           | '[' (expr ',')* expr? ']'
           | '{' (IDENT ':' expr ',')* IDENT ':' expr '}'
+binder   := IDENT (':' TYPE)?
 TYPE     := IDENT                             // 'nat', 'int', 'string', user types
 ```
 
@@ -92,7 +93,7 @@ is described in §6.1.1.
 
 **`\result`** refers to the function's return value (following Frama-C/ACSL convention). It is only valid in `ensures` annotations. The `\` prefix distinguishes it from any TS variable named `result`.
 
-**`forall(k, P)`** accepts an optional explicit type annotation, which may be **any** type — `forall(k: nat, …)`, `forall(s: string, …)`, `forall(x: MyType, …)`. When `k` is unannotated, its type is inferred: if `k` is used as a collection key or element (e.g., `k in arr`, `map.has(k)`, `set.has(k)`, `arr.includes(k)`) → the collection's key/element type; otherwise `Int`/`int`. Same for `exists`.
+**`forall(k, P)`** accepts an optional explicit type annotation, which may be **any** type — `forall(k: nat, …)`, `forall(s: string, …)`, `forall(x: MyType, …)`. When `k` is unannotated, its type is inferred: if `k` is used as a collection key or element (e.g., `k in arr`, `map.has(k)`, `set.has(k)`, `arr.includes(k)`) → the collection's key/element type; otherwise `Int`/`int`. Multiple comma-separated binders (`forall(r: int, u: int, P)`) are shorthand for directly adjacent nested quantifiers (`forall(r: int, forall(u: int, P))`); duplicate names within one binder list are rejected. In Dafny, directly adjacent same-kind quantifiers collapse into a single joint quantifier (`forall r: int, u: int :: …`), allowing multi-argument terms like `cell(n, r, u)` to act as a joint trigger without `{:trigger}` attributes — prefer `forall(r: int, u: int, guard1 && guard2 ==> body)` over `forall(r: int, guard1 ==> forall(u: int, guard2 ==> body))`, where the intervening guard prevents merging and can produce missing-trigger warnings. Same for `exists`.
 
 **`perm(a, b)`** is a spec-only predicate holding iff arrays `a` and `b` are reorderings of each other (equal as multisets); both must be arrays of the same equality-supporting element type. It has no runtime counterpart, so it is rejected outside `//@` annotations. It lowers to Dafny's `multiset(a) == multiset(b)` (a transparent `Perm<T(==)>` predicate, so companion `.dfy` proofs can reason with `multiset` directly). **Dafny backend only** (`//@ backend dafny`). Canonical use: lifting a count's concatenation-homomorphism to permutation invariance. See [`examples/perm.ts`](examples/perm.ts).
 
@@ -496,7 +497,7 @@ With `local`, `SeqFilter` and `SeqAll` replace the corresponding
 | `opt ? f(opt) : undefined` | match on Some/None | `match opt { case Some(v) => Some(f(v)) case None => None }` |
 | `s.indexOf(sub)` | `JSString.indexOf s sub` | `StringIndexOf(s, sub)` |
 | [`s[i]`](examples/stringIndex.ts) (string, in bounds) | `JSString.index s i` | `[s[i]]` (one-element string) |
-| `s.indexOf(sub, from)` | — (rejected) | `StringIndexOfFrom(s, sub, StringSearchPosition(s, from))`; position clamps to `[0, \|s\|]` |
+| `s.indexOf(sub, from)` (integer `from`; use `from ?? 0` for `number \| undefined`) | `JSString.indexOfFrom s sub from`; position clamps to `[0, s.length]` | `StringIndexOfFrom(s, sub, StringSearchPosition(s, from))`; position clamps to `[0, \|s\|]` |
 | `s.lastIndexOf(sub)` | — (rejected) | `StringLastIndexOf(s, sub)` (preamble: `-1` or a match, with no match starting later) |
 | `s.lastIndexOf(sub, from)` | — (rejected) | `StringLastIndexOfFrom(s, sub, StringSearchPosition(s, from))`; position clamps to `[0, \|s\|]` |
 | `s.slice(start, end)` | `JSString.slice s start end` | `s[start..end]` |
@@ -584,8 +585,8 @@ With `local`, `SeqFilter` and `SeqAll` replace the corresponding
 | `"foo"` (enum context) | `.foo` | `Type.foo` |
 | `"foo"` (string context) | `"foo"` | `"foo"` |
 | `x.tag === "foo"` | `match` arm | `x.foo?` |
-| `forall(k, P)` | `∀ k : T, P'` | `forall k :: P'` |
-| `exists(k, P)` | `∃ k : T, P'` | `exists k :: P'` |
+| `forall(k1, ..., kn, P)` | `∀ k1 : T1, ..., ∀ kn : Tn, P'` | `forall k1, ..., kn :: P'` |
+| `exists(k1, ..., kn, P)` | `∃ k1 : T1, ..., ∃ kn : Tn, P'` | `exists k1, ..., kn :: P'` |
 
 ### 3.3 Nat-Typing Rules
 
@@ -1387,22 +1388,22 @@ Both backends generate `match` for the body and ensures. Both verify automatical
 ## 7. `lsc` CLI
 
 ```
-lsc gen [--backend=lean|dafny] <file.ts>      — generate verification artifacts
-lsc gen-check [--backend=dafny] <file.ts>     — gen + additions-only check, no verify (Dafny only)
-lsc check [--backend=lean|dafny] <file.ts>    — gen + verify
-lsc regen --backend=dafny <file.ts>           — regenerate with three-way merge (Dafny only)
-lsc extract <file.ts>                          — print Raw IR JSON (debugging)
-lsc info <file.ts>                             — write a JSON summary of verified functions (backend-neutral)
-lsc info --typed <file.ts>                     — print the machine-readable Typed IR contract (stdout)
-lsc config [<file.ts>]                         — print discovered config and effective options
-lsc claimcheck [<file.ts>]                     — check //@ contract prose vs //@ ensures (forwards to lemmascript-claimcheck)
-lsc runs [--json]                              — report what verification caught, from the run log (§7.8)
-lsc version                                    — print the lemmascript package version
+lsc gen [--backend=lean|dafny] [--jsonl] <file.ts> [file2.ts…]   — generate verification artifacts
+lsc gen-check [--backend=dafny] <file.ts>                         — gen + additions-only check, no verify (Dafny only)
+lsc check [--backend=lean|dafny] <file.ts>                        — gen + verify
+lsc regen --backend=dafny <file.ts>                               — regenerate with three-way merge (Dafny only)
+lsc extract [--jsonl] <file.ts> [file2.ts…]                       — print Raw IR JSON (debugging)
+lsc info <file.ts>                                                — write a JSON summary of verified functions (backend-neutral)
+lsc info --typed [--bodies] [--axioms] [--jsonl] <file.ts> [file2.ts…] — print the machine-readable Typed IR contract (stdout)
+lsc config [<file.ts>]                                            — print discovered config and effective options
+lsc claimcheck [<file.ts>]                                        — check //@ contract prose vs //@ ensures (forwards to lemmascript-claimcheck)
+lsc runs [--json]                                                 — report what verification caught, from the run log (§7.8)
+lsc version                                                       — print the lemmascript package version
 ```
 
 Default backend is Dafny. `extract` and `info` are backend-neutral and always run, regardless of any `//@ backend` directive. With no `<file.ts>`, `gen`, `gen-check`, and `check` batch over the files listed in `LemmaScript-files.txt`.
 
-Within a batch, files in the same tsconfig's source graph share one fully loaded
+Within a batch or multi-file invocation, files in the same tsconfig's source graph share one fully loaded
 TypeScript project, including ambient declarations and module augmentations.
 Files outside that graph or without a tsconfig use isolated projects. Reuse lasts
 only for that CLI invocation; per-file LemmaScript options are still resolved separately.
@@ -1410,6 +1411,7 @@ only for that CLI invocation; per-file LemmaScript options are still resolved se
 **Flags:**
 - `--backend=lean|dafny` — select the backend (default Dafny).
 - `--config=<path>` — use a specific `lemmascript.json` instead of nearest-ancestor discovery.
+- `--jsonl` — valid with `extract`, `info --typed`, and `gen` (with one or more file arguments; required for multiple files with `extract` and `info --typed`). Prints one JSON object per input file to stdout in order: `{"file":…,"ok":true,"exitCode":0,"result":…}` on success or `{"file":…,"ok":false,"exitCode":1,"error":…}` on failure. Continues past per-file failures and exits `1` if any file failed.
 - `--time-limit=<seconds>` — per-VC verification time limit (Dafny: `--verification-time-limit`).
 - `--extra-flags=<string>` — extra flags forwarded verbatim to the backend prover.
 - `--slow` — in batch mode, verify entries whose manifest timeout exceeds 60s (otherwise those get `gen-check`, unless `--time-limit` is supplied).

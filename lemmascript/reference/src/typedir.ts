@@ -37,6 +37,47 @@ export function isBigInt(ty: Ty): boolean {
   return (ty.kind === "int" || ty.kind === "nat") && !!ty.big;
 }
 
+/** Follow named type aliases to their underlying type (cycle-safe). */
+export function unwrapAlias(
+  ty: Ty,
+  resolveAlias?: (name: string) => Ty | undefined,
+): Ty {
+  let cur = ty;
+  const seen = new Set<string>();
+  while (cur.kind === "user" && resolveAlias && !seen.has(cur.name)) {
+    const target = resolveAlias(cur.name);
+    if (!target) break;
+    seen.add(cur.name);
+    cur = target;
+  }
+  return cur;
+}
+
+/** True when `ty` is `nat` or structurally contains a `nat` slot (e.g. `nat[]`,
+ *  `Option<nat>`, or a named type alias expanding to `nat`). */
+export function containsNat(
+  ty: Ty,
+  resolveAlias?: (name: string) => Ty | undefined,
+  seen: ReadonlySet<string> = new Set(),
+): boolean {
+  if (ty.kind === "user") {
+    if (seen.has(ty.name)) return false;
+    const unwrapped = unwrapAlias(ty, resolveAlias);
+    if (unwrapped.kind === "user") return false;
+    const next = new Set(seen);
+    next.add(ty.name);
+    return containsNat(unwrapped, resolveAlias, next);
+  }
+  switch (ty.kind) {
+    case "nat": return true;
+    case "array": case "set": return containsNat(ty.elem, resolveAlias, seen);
+    case "tuple": return ty.elems.some(e => containsNat(e, resolveAlias, seen));
+    case "map": return containsNat(ty.key, resolveAlias, seen) || containsNat(ty.value, resolveAlias, seen);
+    case "optional": case "nullish": return containsNat(ty.inner, resolveAlias, seen);
+    default: return false;
+  }
+}
+
 /** Which absent sentinel an `optional` type models (`"undefined"` by default). */
 export function optAbsent(ty: Extract<Ty, { kind: "optional" }>): "undefined" | "null" {
   return ty.absent ?? "undefined";
@@ -82,7 +123,9 @@ export function tyEqual(a: Ty, b: Ty): boolean {
     }
     case "string": {
       const bs = b as typeof a;
-      return JSON.stringify(a.values ?? null) === JSON.stringify(bs.values ?? null);
+      if (!a.values || !bs.values) return a.values === bs.values;
+      const av = new Set(a.values), bv = new Set(bs.values);
+      return av.size === bv.size && a.values.every(v => bv.has(v));
     }
     case "int": case "nat": return !!a.big === !!(b as typeof a).big;
     case "bool": case "real": case "void": case "null": case "unknown": return true;   // no payload
@@ -113,6 +156,8 @@ export type TExpr =
   | { kind: "unop"; op: string; expr: TExpr; ty: Ty }
   | { kind: "call"; fn: TExpr; args: TExpr[]; ty: Ty; callKind: CallKind;
       builtinId?: BuiltinId;
+      /** Owning datatype of a compiler-inserted constructor application. */
+      ctorOf?: string;
       /** Resolved parameter types for a named callee. Kept so nominal
        *  backends can realize TypeScript structural argument conversions. */
       paramTys?: Ty[];
@@ -127,6 +172,9 @@ export type TExpr =
       spreadOfVariant?: string }
   | { kind: "arrayLiteral"; elems: TExpr[]; ty: Ty }
   | { kind: "seqDistinct"; expr: TExpr; ty: Ty; freshClone?: true }
+  /** Evaluate a non-literal `null`/`void` expression (preserving preconditions
+   *  and side effects) and yield the corresponding `Nullish<T>` sentinel. */
+  | { kind: "nullishSentinel"; expr: TExpr; sentinel: "null" | "undefined"; ty: Ty }
   | { kind: "lambda"; params: { name: string; ty: Ty; rest?: true; defaultValue?: TExpr }[]; body: TStmt[]; ty: Ty }
   | { kind: "conditional"; cond: TExpr; then: TExpr; else: TExpr; ty: Ty }
   | { kind: "optChain"; obj: TExpr; chain: TChainStep[]; ty: Ty }

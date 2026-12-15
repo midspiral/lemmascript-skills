@@ -15,7 +15,7 @@ import { parseExpr } from "./specparser.js";
 import { freshName } from "./names.js";
 import { recognizeBuiltin, builtinSpec, callbackArgumentTypes, callbackBaseArity } from "./builtins.js";
 import { declOf, declOfKind, declOfDotted, declOfTy, tyBaseName, remainingVariant } from "./typedecls.js";
-import { presentFact, variantFact, isArrayFact, typeofStringFact, excludesUndefined } from "./condition-facts.js";
+import { presentFact, pureIndexKey, variantFact, isArrayFact, typeofStringFact, excludesUndefined } from "./condition-facts.js";
 
 // ── Environment ──────────────────────────────────────────────
 
@@ -75,28 +75,60 @@ function refine(env: Env | null, name: string, ty: Ty): Env {
 }
 // ── Access paths ─────────────────────────────────────────────
 
-/** Pure access path — a chain of field accesses rooted at a variable.
- *  E.g. `a.b.c` → { rootVar: "a", fields: ["b", "c"] }. Empty fields
- *  means the path is just the var itself. */
+/** One step of a pure access path: a field projection or a pure subscript. */
+type PathStep =
+  | { kind: "field"; name: string }
+  | { kind: "index"; key: string; vars: string[] };
+
+/** Pure access path — a chain of field accesses (and optionally pure index
+ *  subscripts, when `allowIndex` is true) rooted at a variable.
+ *  E.g. `a.b.c` → `{ rootVar: "a", steps: [field("b"), field("c")] }`.
+ *  `rs[i].version` → `{ rootVar: "rs", steps: [index(i), field("version")] }`. */
 interface AccessPath {
   rootVar: string;
-  fields: string[];
+  steps: PathStep[];
 }
 
-function asRawAccessPath(e: RawExpr): AccessPath | null {
-  if (e.kind === "var") return { rootVar: e.name, fields: [] };
-  if (e.kind === "result") return { rootVar: "\\result", fields: [] };
-  if (e.kind === "field") {
-    const inner = asRawAccessPath(e.obj);
-    if (!inner) return null;
-    return { rootVar: inner.rootVar, fields: [...inner.fields, e.field] };
+function accessPathVars(p: AccessPath): Set<string> {
+  const vars = new Set<string>([p.rootVar]);
+  for (const s of p.steps) {
+    if (s.kind === "index") {
+      for (const v of s.vars) vars.add(v);
+    }
   }
-  return null;
+  return vars;
+}
+
+function extendAccessPathField(base: AccessPath | null, name: string): AccessPath | null {
+  return base ? { rootVar: base.rootVar, steps: [...base.steps, { kind: "field", name }] } : null;
+}
+
+function extendAccessPathIndex(base: AccessPath | null, idx: TExpr): AccessPath | null {
+  if (!base) return null;
+  const k = pureIndexKey(idx);
+  return k ? { rootVar: base.rootVar, steps: [...base.steps, { kind: "index", key: JSON.stringify(k.key), vars: k.vars }] } : null;
 }
 
 function accessPathsEqual(a: AccessPath, b: AccessPath): boolean {
-  return a.rootVar === b.rootVar && a.fields.length === b.fields.length &&
-    a.fields.every((f, i) => f === b.fields[i]);
+  if (a.rootVar !== b.rootVar || a.steps.length !== b.steps.length) return false;
+  return a.steps.every((s, i) => {
+    const t = b.steps[i]!;
+    if (s.kind !== t.kind) return false;
+    return s.kind === "field"
+      ? s.name === (t as Extract<PathStep, { kind: "field" }>).name
+      : s.key === (t as Extract<PathStep, { kind: "index" }>).key;
+  });
+}
+
+function dropShadowedNarrowedPaths(paths: NarrowedPath[], names: Iterable<string>): NarrowedPath[] {
+  const shadowed = new Set(names);
+  if (shadowed.size === 0 || paths.length === 0) return paths;
+  return paths.filter(np => {
+    for (const v of accessPathVars(np.path)) {
+      if (shadowed.has(v)) return false;
+    }
+    return true;
+  });
 }
 
 // ── Context ──────────────────────────────────────────────────
@@ -261,8 +293,21 @@ function coerceToTargetTy(value: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[])
     if (value.kind === "var" && (value.name === "undefined" || value.name === "null")) {
       return { ...value, ty: targetTy };
     }
-    if (value.ty.kind === "void") return { kind: "var", name: "undefined", ty: targetTy };
-    if (value.ty.kind === "null") return { kind: "var", name: "null", ty: targetTy };
+    if (value.kind === "conditional") {
+      const then_ = coerceToTargetTy(value.then, targetTy, typeDecls);
+      const else_ = coerceToTargetTy(value.else, targetTy, typeDecls);
+      return { ...value, then: then_, else: else_, ty: targetTy };
+    }
+    if (value.ty.kind === "void" || value.ty.kind === "null") {
+      // Preserve evaluation of non-literal void/null expressions (e.g. calls
+      // with preconditions or checked reads) before producing the sentinel.
+      return {
+        kind: "nullishSentinel",
+        expr: value,
+        sentinel: value.ty.kind === "null" ? "null" : "undefined",
+        ty: targetTy,
+      };
+    }
     if (value.ty.kind === "nullish") return value;
     if (value.ty.kind === "optional") {
       // Partially narrowed fromNullish already lives in Nullish<T> storage.
@@ -275,11 +320,6 @@ function coerceToTargetTy(value: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[])
         ty: targetTy,
         callKind: "pure",
       };
-    }
-    if (value.kind === "conditional") {
-      const then_ = coerceToTargetTy(value.then, targetTy, typeDecls);
-      const else_ = coerceToTargetTy(value.else, targetTy, typeDecls);
-      return { ...value, then: then_, else: else_, ty: targetTy };
     }
     return wrapNullishValue(value, targetTy);
   }
@@ -306,11 +346,11 @@ function coerceToTargetTy(value: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[])
       const nonVariant = synth.variants.find(v => v.name === "NonArrayBranch");
       if (value.ty.kind === "array" && arrVariant) {
         return { kind: "call", fn: { kind: "var", name: "ArrayBranch", ty: targetTy },
-          args: [value], ty: targetTy, callKind: "pure" };
+          args: [value], ty: targetTy, callKind: "pure", ctorOf: synth.name };
       }
       if (value.ty.kind !== "array" && nonVariant) {
         return { kind: "call", fn: { kind: "var", name: "NonArrayBranch", ty: targetTy },
-          args: [value], ty: targetTy, callKind: "pure" };
+          args: [value], ty: targetTy, callKind: "pure", ctorOf: synth.name };
       }
     }
   }
@@ -340,10 +380,11 @@ function collectEarlyReturnPathNarrowings(cond: TExpr, ctx: Ctx): NarrowedPath[]
       ...collectEarlyReturnPathNarrowings(cond.right, ctx),
     ];
   }
-  // Negated field-path presence: `d.b === undefined` or `!d.b`
+  // Negated field-path presence (and indexed-path presence in specs):
+  // `d.b === undefined`, `rs[0].v === undefined`, or `!d.b`
   const f = presentFact(cond);
-  if (f && f.negated && f.scrutinee.kind === "field") {
-    const path = asTExprAccessPath(f.scrutinee);
+  if (f && f.negated && (f.scrutinee.kind === "field" || (ctx.inSpec && f.scrutinee.kind === "index"))) {
+    const path = asTExprAccessPath(f.scrutinee, ctx.inSpec);
     if (path) return [{ path, narrowedTy: f.innerTy }];
   }
   // Optional-chain comparison with non-undefined: `b?.tag !== 1` or `1 !== b?.tag`
@@ -405,7 +446,7 @@ function applyVariantNarrowing(ctx: Ctx, path: AccessPath, unionTy: Ty, variant:
   const payload = synthVariantPayloadTy(unionTy, variant, ctx);
   if (payload) {
     const nextPaths = [...ctx.narrowedPaths, { path, narrowedTy: payload, variant }];
-    if (path.fields.length === 0) {
+    if (path.steps.length === 0) {
       return { ...withEnv(ctx, refine(ctx.env, path.rootVar, payload)), narrowedPaths: nextPaths };
     }
     return { ...ctx, narrowedPaths: nextPaths };
@@ -501,14 +542,17 @@ function discriminantVariantWhen(cond: TExpr, truth: boolean, ctx: Ctx): Narrowe
   return rem ? { path, narrowedTy: field.obj.ty, variant: rem.name } : null;
 }
 
-/** TExpr → AccessPath. Counterpart to `asRawAccessPath` for resolved trees.
- *  Used by `extractInAtoms` when pulling atoms out of typed spec expressions. */
-function asTExprAccessPath(e: TExpr): AccessPath | null {
-  if (e.kind === "var") return { rootVar: e.name, fields: [] };
+/** TExpr → AccessPath. When `allowIndex` is true, also accepts pure index
+ *  subscripts (`rs[0].version`, `xs[i]`, `grid[i][j]`) for optional/nullish
+ *  path narrowing lowered via checked reads. */
+function asTExprAccessPath(e: TExpr, allowIndex = false): AccessPath | null {
+  if (e.kind === "var") return { rootVar: e.name, steps: [] };
+  if (e.kind === "checkedUnwrap") return asTExprAccessPath(e.expr, allowIndex);
   if (e.kind === "field") {
-    const inner = asTExprAccessPath(e.obj);
-    if (!inner) return null;
-    return { rootVar: inner.rootVar, fields: [...inner.fields, e.field] };
+    return extendAccessPathField(asTExprAccessPath(e.obj, allowIndex), e.field);
+  }
+  if (allowIndex && e.kind === "index") {
+    return extendAccessPathIndex(asTExprAccessPath(e.obj, true), e.idx);
   }
   return null;
 }
@@ -571,7 +615,7 @@ function collectAndChainNarrowings(cond: TExpr, ctx: Ctx): Ctx {
     if (f.scrutinee.kind === "var") {
       return withEnv(ctx, refine(ctx.env, f.scrutinee.name, f.innerTy));
     }
-    const path = asTExprAccessPath(f.scrutinee);
+    const path = asTExprAccessPath(f.scrutinee, ctx.inSpec);
     if (path) {
       return { ...ctx, narrowedPaths: [...ctx.narrowedPaths, { path, narrowedTy: f.innerTy }] };
     }
@@ -612,7 +656,7 @@ function collectOrChainNarrowings(cond: TExpr, ctx: Ctx): Ctx {
     if (f.scrutinee.kind === "var") {
       return withEnv(ctx, refine(ctx.env, f.scrutinee.name, f.innerTy));
     }
-    const path = asTExprAccessPath(f.scrutinee);
+    const path = asTExprAccessPath(f.scrutinee, ctx.inSpec);
     if (path) {
       return { ...ctx, narrowedPaths: [...ctx.narrowedPaths, { path, narrowedTy: f.innerTy }] };
     }
@@ -655,6 +699,11 @@ function expandAlias(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new 
       // Numeric enums must behave as numbers (not truthy user objects).
       if (decl.constEnumMembers) return { kind: "int" };
       const target = decl.aliasOfTy;
+      // Stop here when target resolves to a primitive (primitiveValueType
+      // returns a non-user Ty); fall through to expand structural user aliases.
+      if (target.kind === "user" && primitiveValueType(target, typeDecls, seen).kind !== "user") {
+        return ty;
+      }
       if (target.kind === "array" || target.kind === "map" || target.kind === "set" || target.kind === "optional" || target.kind === "nullish" || target.kind === "user") {
         return expandAlias(target, typeDecls, new Set([...seen, ty.name]));
       }
@@ -1148,32 +1197,53 @@ function hasJsValueEquality(ty: Ty, typeDecls: TypeDeclInfo[], seen = new Set<st
   }
 }
 
-/** Return a reason string if concatenating arrays with element types `rawA` and `rawB`
- *  would silently conflate distinct JS values under a single backend representation
- *  (e.g. `null` vs `undefined` in `Option<T>`, or `number` vs `bigint` in `int`).
- *  Leaves non-conflating spreads (like `TaskId` vs `int` or `seq<int>` vs `seq<nat>`) alone. */
-function arrayConcatConflation(rawA: Ty, rawB: Ty, typeDecls: TypeDeclInfo[]): string | null {
-  const a = primitiveValueType(expandAlias(rawA, typeDecls), typeDecls);
-  const b = primitiveValueType(expandAlias(rawB, typeDecls), typeDecls);
-  const absentKind = (t: Ty): "null" | "undefined" | "both" | null =>
+type ConflationClasses = {
+  absent: "null" | "undefined" | "both" | null;
+  numeric: "number" | "bigint" | null;
+};
+
+/** Classify an element type along the two representation axes that can silently
+ *  conflate distinct JS values under a single backend representation:
+ *   - sentinel representation (`null` | `undefined` | `both`)
+ *   - numeric representation (`number` | `bigint`, including wrapped payloads) */
+function classifyConflation(raw: Ty, typeDecls: TypeDeclInfo[]): ConflationClasses {
+  const t = primitiveValueType(expandAlias(raw, typeDecls), typeDecls);
+  const absent: ConflationClasses["absent"] =
     t.kind === "nullish" || (t.kind === "optional" && t.fromNullish) ? "both"
     : t.kind === "optional" ? optAbsent(t)
     : t.kind === "null" ? "null"
     : t.kind === "void" ? "undefined"
     : null;
-  const absA = absentKind(a);
-  const absB = absentKind(b);
-  if (absA && absB && absA !== absB) {
+  const u = (t.kind === "optional" || t.kind === "nullish") ? t.inner : t;
+  const numeric: ConflationClasses["numeric"] =
+    isBigInt(u) ? "bigint"
+    : (u.kind === "int" || u.kind === "nat" || u.kind === "real") ? "number"
+    : null;
+  return { absent, numeric };
+}
+
+function conflationFromClasses(
+  rawA: Ty, a: ConflationClasses,
+  rawB: Ty, b: ConflationClasses,
+): string | null {
+  if (a.absent && b.absent && a.absent !== b.absent) {
     return `mixing ${tyToCanonical(rawA)} and ${tyToCanonical(rawB)} conflates null and undefined`;
   }
-  const unwrap = (t: Ty): Ty => (t.kind === "optional" || t.kind === "nullish") ? t.inner : t;
-  const ua = unwrap(a);
-  const ub = unwrap(b);
-  const isNum = (t: Ty) => (t.kind === "int" || t.kind === "nat" || t.kind === "real") && !isBigInt(t);
-  if ((isNum(ua) && isBigInt(ub)) || (isBigInt(ua) && isNum(ub))) {
+  if (a.numeric && b.numeric && a.numeric !== b.numeric) {
     return `mixing ${tyToCanonical(rawA)} and ${tyToCanonical(rawB)} conflates number and bigint`;
   }
   return null;
+}
+
+/** Return a reason string if concatenating arrays with element types `rawA` and `rawB`
+ *  would silently conflate distinct JS values under a single backend representation
+ *  (e.g. `null` vs `undefined` in `Option<T>`, or `number` vs `bigint` in `int`).
+ *  Leaves non-conflating spreads (like `TaskId` vs `int` or `seq<int>` vs `seq<nat>`) alone. */
+function arrayConcatConflation(rawA: Ty, rawB: Ty, typeDecls: TypeDeclInfo[]): string | null {
+  return conflationFromClasses(
+    rawA, classifyConflation(rawA, typeDecls),
+    rawB, classifyConflation(rawB, typeDecls),
+  );
 }
 
 /** Normalize a value-equality element type for compatibility comparison:
@@ -1240,17 +1310,67 @@ function assertSetSpreadPreservesJsEquality(arr: TExpr, inferredElem: Ty | undef
   }
 }
 
+/** Verify that a `Set` element type uses JS value equality (SameValueZero
+ *  agrees with structural backend equality). Rejects objects, arrays, tuples,
+ *  records, unions, functions, `unknown`, and unconstrained generics. */
+function assertSetElemHasJsValueEquality(elemTy: Ty, typeDecls: TypeDeclInfo[]): void {
+  const norm = normalizeValueEqTy(elemTy, typeDecls);
+  if (!hasJsValueEquality(norm, typeDecls)) {
+    throw new Error(
+      `new Set(...) requires value-equality elements (got ${tyToCanonical(elemTy)}; JavaScript Set compares non-primitives by reference or distinguishes mixed types)`,
+    );
+  }
+}
+
+/** Verify that constructing `new Set<targetElem>(source)` from an array or
+ *  existing `Set` preserves JS value equality and does not silently widen a
+ *  narrower storage representation (e.g. `Option<T>` into `Nullish<T>`). */
+function assertSetSourceCompatible(
+  sourceElem: Ty,
+  targetElem: Ty | undefined,
+  typeDecls: TypeDeclInfo[],
+  sourceKind: "array" | "Set",
+  allowEmpty = false,
+): void {
+  const expandedTarget = targetElem ? expandAlias(targetElem, typeDecls) : undefined;
+  if (expandedTarget) {
+    assertSetElemHasJsValueEquality(expandedTarget, typeDecls);
+  }
+  if (allowEmpty) return;
+  const expandedSource = expandAlias(sourceElem, typeDecls);
+  assertSetElemHasJsValueEquality(expandedSource, typeDecls);
+  if (expandedTarget) {
+    const conflation = arrayConcatConflation(expandedSource, expandedTarget, typeDecls);
+    if (conflation) {
+      throw new Error(`Cannot widen ${sourceKind} into new Set(...): ${conflation}`);
+    }
+    if (expandedTarget.kind === "nullish" && expandedSource.kind !== "nullish") {
+      throw new Error(
+        `Cannot widen ${sourceKind} of ${tyToCanonical(sourceElem)} into Set<${tyToCanonical(targetElem!)}> without converting elements to Nullish`,
+      );
+    }
+  }
+}
+
 /** Resolve an array/call spread segment (`...expr`). Spreading `new Set(...)`
  *  deduplicates in JS insertion order via `seqDistinct` rather than round-tripping
  *  through an unordered `set`/`Std.HashSet`. Restricted to element types whose
  *  modeled equality agrees with JS SameValueZero. */
 function resolveSpreadSegment(rawArg: RawExpr, ctx: Ctx): TExpr {
-  const inner = rawArg.kind === "nonNull" ? rawArg.expr : rawArg;
+  let inner = rawArg.kind === "nonNull" ? rawArg.expr : rawArg;
+  const setCloneTargets: Ty[] = [];
+  while (inner.kind === "setClone") {
+    if (inner.elemType) setCloneTargets.push(inner.elemType);
+    inner = inner.expr.kind === "nonNull" ? inner.expr.expr : inner.expr;
+  }
   const distinct = (arr: TExpr, ty: Ty, inferredElem?: Ty): TExpr => {
     if (ty.kind !== "array") {
       throw new Error(`Spreading new Set(...) into an array requires value-equality elements (got ${tyToCanonical(ty)})`);
     }
     assertSetSpreadPreservesJsEquality(arr, inferredElem ?? ty.elem, ctx.typeDecls);
+    for (const target of setCloneTargets) {
+      assertSetSourceCompatible(inferredElem ?? ty.elem, target, ctx.typeDecls, "Set");
+    }
     return { kind: "seqDistinct", expr: arr, ty };
   };
   if (inner.kind === "setFromArray") {
@@ -1501,6 +1621,17 @@ function resolveConstEnumMember(obj: RawExpr, name: string, ctx: Ctx): TExpr | u
   return resolveExpr({ kind: "num", value: member.value }, ctx);
 }
 
+/** Resolve collection literal elements against an optional expected element type,
+ *  threading `returnTy` for record/union resolution and coercing each element
+ *  (string-union enums, real literals, Option/Nullish wrappers, etc.). */
+function resolveCoercedElems(rawElems: RawExpr[], elemTy: Ty | null, ctx: Ctx): TExpr[] {
+  const elemCtx = elemTy ? { ...ctx, returnTy: elemTy } : ctx;
+  return rawElems.map(el => {
+    const r = resolveExpr(el, elemCtx);
+    return elemTy ? coerceToTargetTy(r, elemTy, ctx.typeDecls) : r;
+  });
+}
+
 function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
   const expr = resolveExprInner(e, ctx);
   const out = { ...expr, ty: primitiveValueType(expr.ty, ctx.typeDecls) };
@@ -1556,7 +1687,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       let rightCtx = ctx;
       let rawRight = e.right;
       if (e.op === "&&" || e.op === "==>") {
-        rightCtx = collectAndChainNarrowings(left, ctx);
+        rightCtx = withInAtoms(collectAndChainNarrowings(left, ctx), extractInAtoms(left));
       } else if (e.op === "||") {
         // Preserve direct single-optional var comparisons (`opt === null || x < opt`,
         // `excludeTag === undefined || getTagId(t) !== excludeTag`) for transform's
@@ -1800,6 +1931,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // `if (k in m)`, or a loop invariant — narrow to V. Parallels how `narrowedPaths`
       // narrows `obj.field.field` under optional-undefined checks.
       let idxTy: Ty;
+      let narrowedMapKey: true | undefined;
       if (obj.ty.kind === "array") {
         idxTy = obj.ty.elem;
       } else if (obj.ty.kind === "string") {
@@ -1820,16 +1952,27 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         const narrowed = Boolean(objPath && idxPath && ctx.narrowedIndices.some(
           n => accessPathsEqual(n.obj, objPath) && accessPathsEqual(n.idx, idxPath)
         ));
+        if (narrowed) narrowedMapKey = true;
         // Reuse executable `map.get` flattening so `r[k]` on `Record<K, V | null>`
         // resolves to `Nullish<V>` (matching the emitter) rather than `Option<Option<V>>`.
         idxTy = narrowed ? obj.ty.value : builtinSpec("map.get").ret(obj.ty, [idx], { inSpec: false });
-        return { kind: "index", obj, idx, ty: idxTy, ...(narrowed ? { narrowedMapKey: true as const } : {}) };
       } else {
         const recIdx = tryRecordIndexByEnum(obj, idx, ctx);
         if (recIdx) return recIdx;
         idxTy = { kind: "unknown" as const };
       }
-      return { kind: "index", obj, idx, ty: idxTy };
+      if (ctx.inSpec && ctx.narrowedPaths.length > 0) {
+        const myPath = extendAccessPathIndex(asTExprAccessPath(obj, true), idx);
+        if (myPath) {
+          for (let i = ctx.narrowedPaths.length - 1; i >= 0; i--) {
+            if (accessPathsEqual(ctx.narrowedPaths[i]!.path, myPath)) {
+              idxTy = ctx.narrowedPaths[i]!.narrowedTy;
+              break;
+            }
+          }
+        }
+      }
+      return { kind: "index", obj, idx, ty: idxTy, ...(narrowedMapKey ? { narrowedMapKey } : {}) };
     }
 
     case "field": {
@@ -1841,11 +1984,11 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       let isDiscriminant = false;
       let ty: Ty = { kind: "unknown" };
 
-      // Check narrowed path context (from conditional optional checks).
-      // Applies when the current field-access forms a pure access path AND
-      // that path is in the narrowedPaths list.
+      // Check narrowed path context (from conditional optional/nullish checks).
+      // Applies when the current field-access forms a pure access path (including
+      // pure index subscripts in spec contexts) present in `narrowedPaths`.
       if (ctx.narrowedPaths.length > 0) {
-        const myPath = asRawAccessPath(e);
+        const myPath = extendAccessPathField(asTExprAccessPath(obj, ctx.inSpec), e.field);
         if (myPath) {
           for (let i = ctx.narrowedPaths.length - 1; i >= 0; i--) {
             if (accessPathsEqual(ctx.narrowedPaths[i]!.path, myPath)) {
@@ -1861,7 +2004,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // supplies the field's type when not already narrowed.
       let ofVariant: string | undefined;
       if (ctx.narrowedPaths.length > 0 && obj.ty.kind === "user") {
-        const objPath = asRawAccessPath(e.obj);
+        const objPath = asTExprAccessPath(obj);
         let np: NarrowedPath | undefined;
         if (objPath) {
           for (let i = ctx.narrowedPaths.length - 1; i >= 0; i--) {
@@ -2209,14 +2352,18 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       const varTy: Ty = e.varType !== "int" ? parseSpecType(e.varType)
         : inferQuantVarType(e.var, e.body, ctx) ?? { kind: "int" };
       const bound = quantified(ctx.env, e.var, varTy);
-      return { kind: "forall", var: bound.emittedName ?? e.var, varTy, body: resolveExpr(e.body, withEnv(ctx, bound)), ty: { kind: "bool" } };
+      const qName = bound.emittedName ?? e.var;
+      const bodyCtx: Ctx = { ...withEnv(ctx, bound), narrowedPaths: dropShadowedNarrowedPaths(ctx.narrowedPaths, [e.var, qName]) };
+      return { kind: "forall", var: qName, varTy, body: resolveExpr(e.body, bodyCtx), ty: { kind: "bool" } };
     }
 
     case "exists": {
       const varTy: Ty = e.varType !== "int" ? parseSpecType(e.varType)
         : inferQuantVarType(e.var, e.body, ctx) ?? { kind: "int" };
       const bound = quantified(ctx.env, e.var, varTy);
-      return { kind: "exists", var: bound.emittedName ?? e.var, varTy, body: resolveExpr(e.body, withEnv(ctx, bound)), ty: { kind: "bool" } };
+      const qName = bound.emittedName ?? e.var;
+      const bodyCtx: Ctx = { ...withEnv(ctx, bound), narrowedPaths: dropShadowedNarrowedPaths(ctx.narrowedPaths, [e.var, qName]) };
+      return { kind: "exists", var: qName, varTy, body: resolveExpr(e.body, bodyCtx), ty: { kind: "bool" } };
     }
 
     case "arrayLiteral": {
@@ -2239,13 +2386,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // otherwise leave ctx untouched.
       const rtUnwrapped = (ctx.returnTy.kind === "optional" || ctx.returnTy.kind === "nullish") ? ctx.returnTy.inner : ctx.returnTy;
       const expectedElem = rtUnwrapped.kind === "array" ? rtUnwrapped.elem : null;
-      const elemCtx = expectedElem ? { ...ctx, returnTy: expectedElem } : ctx;
-      const elems = e.elems.map(el => {
-        const r = resolveExpr(el, elemCtx);
-        // Coerce a bare string-literal element to a string-union enum (e.g.
-        // `["off", …]: ModelThinkingLevel[]`), like return/arg positions.
-        return expectedElem ? coerceToTargetTy(r, expectedElem, ctx.typeDecls) : r;
-      });
+      const elems = resolveCoercedElems(e.elems, expectedElem, ctx);
       const elemTy: Ty = elems.length > 0 ? elems[0].ty : { kind: "unknown" };
       // No expected collection type: infer array vs tuple from the elements —
       // heterogeneous element types can't be a homogeneous seq, so they form a
@@ -2335,12 +2476,26 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
     }
 
     case "setFromArray": {
+      const targetElem = e.elemType ? expandAlias(e.elemType, ctx.typeDecls) : undefined;
       const arr = resolveExpr(e.expr, ctx);
       const arrTy = expandAlias(arr.ty, ctx.typeDecls);
       if (arrTy.kind !== "array")
         throw new Error(`new Set(...) expects an array argument (got ${arrTy.kind})`);
+      const isEmptyLit = arr.kind === "arrayLiteral" && arr.elems.length === 0;
+      assertSetSourceCompatible(arrTy.elem, e.elemType, ctx.typeDecls, "array", isEmptyLit);
+      const elemTy = arrTy.elem.kind === "unknown" && targetElem ? targetElem : arrTy.elem;
       const fn: TExpr = { kind: "var", name: "SetFromSeq", ty: { kind: "unknown" } };
-      return { kind: "call", fn, args: [arr], ty: { kind: "set", elem: arrTy.elem }, callKind: "pure" };
+      return { kind: "call", fn, args: [arr], ty: { kind: "set", elem: elemTy }, callKind: "pure" };
+    }
+
+    case "setClone": {
+      const inner = resolveExpr(e.expr, ctx);
+      const innerTy = expandAlias(inner.ty, ctx.typeDecls);
+      if (innerTy.kind !== "set") {
+        throw new Error(`new Set(...) clone expects a Set argument (got ${innerTy.kind})`);
+      }
+      assertSetSourceCompatible(innerTy.elem, e.elemType, ctx.typeDecls, "Set");
+      return inner;
     }
 
     case "spread":
@@ -2348,7 +2503,47 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
 
     case "emptyCollection": {
       const ty = e.type ?? parseSpecType(e.tsType);
-      const elems = e.initElems ? e.initElems.map(el => resolveExpr(el, ctx)) : [];
+      const setTy = expandAlias(ty, ctx.typeDecls);
+      const hasInitElems = !!(e.initElems && e.initElems.length > 0);
+      const elemTy = setTy.kind === "set" ? setTy.elem : null;
+      if (hasInitElems && elemTy) {
+        assertSetElemHasJsValueEquality(elemTy, ctx.typeDecls);
+      }
+      const coerceTy = elemTy && elemTy.kind !== "unknown" ? elemTy : null;
+      const elems = e.initElems ? resolveCoercedElems(e.initElems, coerceTy, ctx) : [];
+      if (hasInitElems) {
+        const targetClass = coerceTy ? classifyConflation(coerceTy, ctx.typeDecls) : null;
+        let firstAbsent: { raw: Ty; kind: NonNullable<ConflationClasses["absent"]> } | null = null;
+        let firstNumeric: { raw: Ty; kind: NonNullable<ConflationClasses["numeric"]> } | null = null;
+        for (const el of elems) {
+          assertSetElemHasJsValueEquality(el.ty, ctx.typeDecls);
+          const cls = classifyConflation(el.ty, ctx.typeDecls);
+          if (coerceTy && targetClass) {
+            const conflation = conflationFromClasses(el.ty, cls, coerceTy, targetClass);
+            if (conflation) {
+              throw new Error(`Cannot construct new Set(...): ${conflation}`);
+            }
+          }
+          if (cls.absent) {
+            if (!firstAbsent) {
+              firstAbsent = { raw: el.ty, kind: cls.absent };
+            } else if (firstAbsent.kind !== cls.absent) {
+              throw new Error(
+                `Cannot construct new Set(...): mixing ${tyToCanonical(firstAbsent.raw)} and ${tyToCanonical(el.ty)} conflates null and undefined`,
+              );
+            }
+          }
+          if (cls.numeric) {
+            if (!firstNumeric) {
+              firstNumeric = { raw: el.ty, kind: cls.numeric };
+            } else if (firstNumeric.kind !== cls.numeric) {
+              throw new Error(
+                `Cannot construct new Set(...): mixing ${tyToCanonical(firstNumeric.raw)} and ${tyToCanonical(el.ty)} conflates number and bigint`,
+              );
+            }
+          }
+        }
+      }
       return { kind: "arrayLiteral", elems, ty };
     }
 
@@ -2371,7 +2566,7 @@ function resolveSpecs(specs: string[], ctx: Ctx, threadAcrossSpecs = false): TEx
     for (const clause of splitConj(parseExpr(spec))) {
       const resolved = resolveExpr(clause, clauseCtx);
       result.push(resolved);
-      clauseCtx = collectAndChainNarrowings(resolved, clauseCtx);
+      clauseCtx = withInAtoms(collectAndChainNarrowings(resolved, clauseCtx), extractInAtoms(resolved));
     }
     if (threadAcrossSpecs) specCtx = clauseCtx;
   }
@@ -2392,7 +2587,7 @@ function rawExprMentionsAny(e: RawExpr, names: Set<string>): boolean {
     case "var": return names.has(e.name);
     case "num": case "bigint": case "str": case "bool": case "havoc": return false;
     case "binop": return rawExprMentionsAny(e.left, names) || rawExprMentionsAny(e.right, names);
-    case "unop": case "nonNull": case "spread": case "setFromArray": return rawExprMentionsAny(e.expr, names);
+    case "unop": case "nonNull": case "spread": case "setFromArray": case "setClone": return rawExprMentionsAny(e.expr, names);
     case "field": return rawExprMentionsAny(e.obj, names);
     case "index": return rawExprMentionsAny(e.obj, names) || rawExprMentionsAny(e.idx, names);
     case "call": return rawExprMentionsAny(e.fn, names) || e.args.some(a => rawExprMentionsAny(a, names));
@@ -2435,8 +2630,11 @@ function pathAtOrBelowTarget(npPath: AccessPath, target: string): boolean {
   const parts = target.split(".");
   if (npPath.rootVar !== parts[0]) return false;
   const targetFields = parts.slice(1);
-  if (npPath.fields.length < targetFields.length) return false;
-  return targetFields.every((f, i) => npPath.fields[i] === f);
+  if (npPath.steps.length < targetFields.length) return false;
+  return targetFields.every((f, i) => {
+    const step = npPath.steps[i]!;
+    return step.kind === "field" && step.name === f;
+  });
 }
 
 /** Collect whole-variable assignment roots and dotted field-write targets
@@ -2591,7 +2789,10 @@ function resolveBlock(stmts: RawStmt[], ctx: Ctx): TStmt[] {
           fieldTy = lookupFieldTy(cur, parts[i]!, currentCtx).ty;
         }
         if ((fieldTy?.kind === "optional" || fieldTy?.kind === "nullish") && isDefinitelyPresent(fieldTy)) {
-          narrowedPaths = [...narrowedPaths, { path: { rootVar: root, fields: parts.slice(1) }, narrowedTy: fieldTy.inner }];
+          narrowedPaths = [...narrowedPaths, {
+            path: { rootVar: root, steps: parts.slice(1).map(name => ({ kind: "field" as const, name })) },
+            narrowedTy: fieldTy.inner,
+          }];
         }
       } else {
         narrowedPaths = narrowedPaths.filter(np => np.path.rootVar !== s.target);
@@ -2601,12 +2802,12 @@ function resolveBlock(stmts: RawStmt[], ctx: Ctx): TStmt[] {
         } else if (storage?.kind === "user") {
           const synth = findSynthArrayUnion(storage.name, ctx.typeDecls);
           if (synth && typed.kind === "assign") {
-            if (typed.value.kind === "call" && typed.value.fn.kind === "var" &&
+            if (typed.value.kind === "call" && typed.value.ctorOf === synth.name && typed.value.fn.kind === "var" &&
                 (typed.value.fn.name === "ArrayBranch" || typed.value.fn.name === "NonArrayBranch")) {
               const payload = synthVariantPayloadTy(storage, typed.value.fn.name, currentCtx);
               if (payload) {
                 env = refine(env, s.target, payload);
-                narrowedPaths = [...narrowedPaths, { path: { rootVar: s.target, fields: [] }, narrowedTy: payload, variant: typed.value.fn.name }];
+                narrowedPaths = [...narrowedPaths, { path: { rootVar: s.target, steps: [] }, narrowedTy: payload, variant: typed.value.fn.name }];
               } else {
                 env = refine(env, s.target, storage);
               }
@@ -2624,7 +2825,7 @@ function resolveBlock(stmts: RawStmt[], ctx: Ctx): TStmt[] {
                 nextVariant = typed.value.ofVariant;
               }
               if (nextVariant) {
-                narrowedPaths = [...narrowedPaths, { path: { rootVar: s.target, fields: [] }, narrowedTy: storage, variant: nextVariant }];
+                narrowedPaths = [...narrowedPaths, { path: { rootVar: s.target, steps: [] }, narrowedTy: storage, variant: nextVariant }];
               }
             }
           }
@@ -2661,7 +2862,7 @@ function resolveBlock(stmts: RawStmt[], ctx: Ctx): TStmt[] {
           env = refine(env, n.varName, n.innerTy);
         }
         for (const np of collectEarlyReturnPathNarrowings(typed.cond, currentCtx)) {
-          if (np.path.fields.length === 0) {
+          if (np.path.steps.length === 0) {
             env = refine(env, np.path.rootVar, np.narrowedTy);
           } else {
             narrowedPaths = [...narrowedPaths, np];
@@ -2779,7 +2980,7 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
         const variants: (string | undefined)[] = [];
         let curTy: Ty | undefined = storageLookup(ctx.env, root);
         for (let i = 0; i < fields.length; i++) {
-          const v = lookupNarrowedVariant({ rootVar: root, fields: fields.slice(0, i) }, ctx);
+          const v = lookupNarrowedVariant({ rootVar: root, steps: fields.slice(0, i).map(name => ({ kind: "field" as const, name })) }, ctx);
           variants.push(v);
           if (curTy) {
             const unwrapped = (curTy.kind === "optional" || curTy.kind === "nullish") ? curTy.inner : curTy;
@@ -3014,7 +3215,8 @@ function collectCallsExpr(e: RawExpr, fns: Set<string>, out: Set<string>): void 
       for (const a of e.args) collectCallsExpr(a, fns, out);
       return;
     case "binop": collectCallsExpr(e.left, fns, out); collectCallsExpr(e.right, fns, out); return;
-    case "unop": case "nonNull": case "spread": case "setFromArray": collectCallsExpr(e.expr, fns, out); return;
+    case "nullish": collectCallsExpr(e.left, fns, out); collectCallsExpr(e.right, fns, out); return;
+    case "unop": case "nonNull": case "spread": case "setFromArray": case "setClone": collectCallsExpr(e.expr, fns, out); return;
     case "field": collectCallsExpr(e.obj, fns, out); return;
     case "index": collectCallsExpr(e.obj, fns, out); collectCallsExpr(e.idx, fns, out); return;
     case "record":
@@ -3251,7 +3453,10 @@ export function resolveModule(raw: RawModule): TModule {
     const params = ext.params.map(p => p.type ?? parseSpecType(p.tsType));
     const returnTy = ext.returnTy ?? parseSpecType(ext.returnType);
     externs.set(ext.qualified, { flat: ext.flat, params, returnTy, impure: ext.impure });
-    if (!ext.qualified.includes(".")) fnReturns.set(ext.qualified, returnTy);
+    if (!ext.qualified.includes(".")) {
+      fnReturns.set(ext.qualified, returnTy);
+      if (!fnParams.has(ext.qualified)) fnParams.set(ext.qualified, params);
+    }
   }
   // Second pass: resolve the lifted `requires`/`ensures` strings in each
   // extern's own param scope. `\result` is in scope under `ensures`.

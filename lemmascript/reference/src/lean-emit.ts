@@ -8,7 +8,7 @@
 import type { Expr, Stmt, Decl, Module, MatchPattern } from "./ir.js";
 import { anyExpr, anyExprInStmts, decimalNumberLiteral, usesName, usesNameInDecl, patternBinders } from "./ir.js";
 import type { Ty } from "./typedir.js";
-import { optAbsent } from "./typedir.js";
+import { containsNat, optAbsent } from "./typedir.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 
 // ── Ty → Lean type string ──────────────────────────────────
@@ -68,7 +68,7 @@ function tyToLean(ty: Ty): string {
       const inner = tyToLean(ty.inner);
       return inner.includes(" ") ? `Nullish (${inner})` : `Nullish ${inner}`;
     }
-    case "user": return ty.name;
+    case "user": return escapeName(ty.name);
     case "fn": {
       const params = ty.params.length === 0 ? ["Unit"] : ty.params.map(p => {
         const s = tyToLean(p);
@@ -90,14 +90,31 @@ function tyToLean(ty: Ty): string {
 // ── Lean keyword escaping ────────────────────────────────────
 
 const LEAN_KEYWORDS = new Set([
-  "def", "theorem", "lemma", "example", "structure", "class", "instance",
-  "inductive", "where", "match", "with", "if", "then", "else", "do",
-  "let", "mut", "return", "for", "in", "while", "break", "continue",
-  "import", "open", "section", "namespace", "end", "set_option",
-  "variable", "axiom", "constant", "private", "protected", "noncomputable",
-  "partial", "unsafe", "macro", "syntax", "by", "fun", "have", "show",
-  "at", "from", "to", "deriving", "extends", "true", "false",
-  // Velvet command keywords also reserve otherwise ordinary TS identifiers.
+  // Declarations, modifiers, and module commands
+  "def", "abbrev", "theorem", "lemma", "example", "structure", "class", "instance",
+  "inductive", "coinductive", "opaque", "axiom", "constant", "universe", "variable",
+  "variables", "mutual", "attribute", "import", "export", "open", "section",
+  "namespace", "end", "set_option", "private", "protected", "public", "local",
+  "scoped", "noncomputable", "partial", "unsafe", "meta", "nonrec", "rec",
+  "where", "deriving", "extends", "omit", "include", "hiding", "renaming",
+  "generalizing", "initialize", "builtin_initialize",
+  // Syntax, notations, and metaprogramming
+  "prefix", "infix", "infixl", "infixr", "postfix", "notation", "macro",
+  "macro_rules", "syntax", "elab", "elab_rules", "declare_syntax_cat",
+  // Terms, control flow, and do-notation
+  "match", "matches", "nomatch", "nofun", "with", "if", "bif", "then", "else",
+  "do", "let", "letI", "let_fun", "let_delayed", "mut", "return", "for", "in",
+  "while", "break", "continue", "repeat", "until", "unless", "try", "catch",
+  "finally", "by", "fun", "forall", "exists", "have", "haveI", "show", "suffices",
+  "calc", "at", "from", "to", "sorry", "match_expr",
+  // Termination and fixpoints
+  "decreasing", "termination_by", "decreasing_by",
+  "partial_fixpoint", "inductive_fixpoint", "coinductive_fixpoint",
+  // Universes and Bool constructors (invalid as plain let-binders)
+  "Type", "Sort", "Prop", "true", "false",
+  // Common identifiers reserved by Mathlib syntax active under `import LemmaScript`
+  "alias", "assert", "deprecate", "says", "seal", "stacks", "sudo", "unseal", "using",
+  // Velvet command keywords
   "method", "returns", "given", "requires", "signals", "ensures", "prove_correct",
   "invariant", "done_with",
 ]);
@@ -113,6 +130,9 @@ function escapeName(name: string): string {
   // \result is carried through the IR as the var name "\\result"; render it
   // as the method's return-value identifier (matches `returns (res : T)`).
   if (name === "\\result") return _resultName;
+  if (name.includes(".")) {
+    return name.split(".").map(seg => LEAN_KEYWORDS.has(seg) ? `«${seg}»` : seg).join(".");
+  }
   return LEAN_KEYWORDS.has(name) ? `«${name}»` : name;
 }
 
@@ -137,7 +157,7 @@ function prec(op: string): number { return PREC[op] ?? 10; }
 // process (types first), we accumulate the registry across calls rather than
 // clearing it per file.
 type CtorInfo = { name: string; fields: { name: string; type: Ty }[] };
-const _unionCtors = new Map<string, CtorInfo[]>();
+const _unionDecls = new Map<string, Extract<Decl, { kind: "inductive" }>>();
 
 // Types that transitively reference an `opaque` type can't derive `Repr` or
 // `DecidableEq` (the opaque type provides neither). `Inhabited` still derives
@@ -145,13 +165,14 @@ const _unionCtors = new Map<string, CtorInfo[]>();
 // "Unknown" (the `any`/`unknown` carrier) is opaque by construction.
 const _opaqueNames = new Set<string>(["Unknown"]);
 const _typeRefs = new Map<string, Set<string>>();
+const _typeAliases = new Map<string, Ty>();
 const _taintedTypes = new Set<string>();
 
 function collectUserRefs(ty: Ty, into: Set<string>): void {
   switch (ty.kind) {
     case "array": case "set": collectUserRefs(ty.elem, into); break;
     case "tuple": ty.elems.forEach(el => collectUserRefs(el, into)); break;
-    case "optional": collectUserRefs(ty.inner, into); break;
+    case "optional": case "nullish": collectUserRefs(ty.inner, into); break;
     case "map": collectUserRefs(ty.key, into); collectUserRefs(ty.value, into); break;
     case "fn": ty.params.forEach(p => collectUserRefs(p, into)); collectUserRefs(ty.result, into); break;
     case "user": into.add(ty.name.includes("<") ? ty.name.slice(0, ty.name.indexOf("<")) : ty.name); break;
@@ -162,13 +183,18 @@ function collectUserRefs(ty: Ty, into: Set<string>): void {
 function registerInductives(decls: Decl[]): void {
   for (const d of decls) {
     if (d.kind === "inductive") {
-      _unionCtors.set(d.name, d.constructors);
+      _unionDecls.set(d.name, d);
       const refs = new Set<string>();
       for (const c of d.constructors) for (const f of c.fields) collectUserRefs(f.type, refs);
       _typeRefs.set(d.name, refs);
     } else if (d.kind === "structure") {
       const refs = new Set<string>();
       for (const f of d.fields) collectUserRefs(f.type, refs);
+      _typeRefs.set(d.name, refs);
+    } else if (d.kind === "type-alias") {
+      _typeAliases.set(d.name, d.target);
+      const refs = new Set<string>();
+      collectUserRefs(d.target, refs);
       _typeRefs.set(d.name, refs);
     } else if (d.kind === "opaque-type") {
       _opaqueNames.add(d.name);
@@ -214,22 +240,31 @@ const LEAN_CTOR_MAP: Record<string, string> = {
   "nullishValue": "value",
 };
 
+// Lean `inductive` parses declaration modifiers right after `|`, so only these
+// 8 modifier tokens fail as bare constructor names; other keywords (such as
+// `until`, `prefix`, `at`) are valid bare constructors after `|` and `.`.
+const LEAN_CTOR_MODIFIERS = new Set([
+  "meta", "noncomputable", "nonrec", "partial",
+  "private", "protected", "public", "unsafe",
+]);
+
 /** Constructor names come from source strings (string-union values,
  *  discriminated-union tags) and may contain non-identifier characters
- *  ("spec-pure"); guillemet-quote those — exact and collision-free. */
+ *  ("spec-pure") or Lean decl-modifier keywords ("private"); guillemet-quote
+ *  those — exact and collision-free. */
 function leanCtorName(name: string): string {
   if (Object.hasOwn(LEAN_CTOR_MAP, name)) {
     _needsNullish = true;
     return LEAN_CTOR_MAP[name];
   }
-  return /^[A-Za-z_][A-Za-z0-9_'!?]*$/.test(name) ? name : `«${name}»`;
+  return /^[A-Za-z_][A-Za-z0-9_'!?]*$/.test(name) && !LEAN_CTOR_MODIFIERS.has(name) ? name : `«${name}»`;
 }
 
 /** Render a match pattern to Lean syntax: `_`, a quoted literal, or `.ctor args`. */
 function renderLeanPattern(p: MatchPattern): string {
   if (p.kind === "wild") return "_";
   if (p.kind === "literal") return emitExpr({ kind: "str", value: p.value });
-  return "." + [leanCtorName(p.ctor), ...p.binders].join(" ");
+  return "." + [leanCtorName(p.ctor), ...p.binders.map(escapeName)].join(" ");
 }
 
 // A Bool-valued atom that does NOT coerce to Prop: an inlined union discriminator
@@ -237,14 +272,22 @@ function renderLeanPattern(p: MatchPattern): string {
 // `match` used as a Bool — neither has a `Decidable` instance Lean can synthesize
 // through the `match`. Under a Prop connective (∧/∨/¬) such an operand is a type
 // error, so its presence forces the whole body to Bool connectives.
+/** Constructor tests need no equality on payloads. Keep enum equality stable
+ *  when the emitted type actually derives DecidableEq. */
+function matchDiscriminator(e: Expr): CtorInfo | undefined {
+  if (e.kind !== "binop" || (e.op !== "=" && e.op !== "≠") || e.right.kind !== "constructor") return;
+  const rhs = e.right;
+  if (rhs.args && rhs.args.length > 0) return;
+  const rawType = rhs.type;
+  const baseType = rawType?.includes("<") ? rawType.slice(0, rawType.indexOf("<")) : rawType;
+  const decl = baseType ? _unionDecls.get(baseType) : undefined;
+  if (!decl) return;
+  const ctor = decl.constructors.find(c => c.name === rhs.name);
+  if (ctor && (ctor.fields.length > 0 || !decl.deriving.includes("DecidableEq") || _taintedTypes.has(decl.name))) return ctor;
+}
+
 function isNonCoercibleBoolAtom(e: Expr): boolean {
-  if (e.kind === "match") return true;
-  if (e.kind === "binop" && (e.op === "=" || e.op === "≠") && e.right.kind === "constructor") {
-    const rhs = e.right; // capture the narrowed node so it survives the closure below
-    const ctor = rhs.type ? _unionCtors.get(rhs.type)?.find(c => c.name === rhs.name) : undefined;
-    return !!ctor && ctor.fields.length > 0;
-  }
-  return false;
+  return e.kind === "match" || matchDiscriminator(e) !== undefined;
 }
 
 // A ∧/∨/¬ connective with a non-coercible operand — the specific node that would
@@ -255,6 +298,11 @@ function connectiveHasNonCoercibleOperand(e: Expr): boolean {
   return false;
 }
 
+// Expressions that carry an elaboration-time proof obligation (`by grind` / `by omega`)
+// and therefore need enclosing control flow (`if`, `&&`/`||`, `→`, early-exit `if`)
+// to bind their guard hypothesis dependently.
+const needsDepProof = (e: Expr): boolean => e.kind === "checkedUnwrap" || e.kind === "checkedToNat";
+
 // True iff some ∧/∨/¬ connective in `e` has a non-coercible operand, i.e. emitting
 // the body with Prop connectives would fail to elaborate. (A decidable atom coerces,
 // so a body with no such operand stays Prop — this keeps arithmetic predicates like
@@ -262,8 +310,8 @@ function connectiveHasNonCoercibleOperand(e: Expr): boolean {
 function needsBoolConnectives(e: Expr): boolean {
   return anyExpr(e, x =>
     connectiveHasNonCoercibleOperand(x) ||
-    ((x.kind === "binop" && (x.op === "∧" || x.op === "∨") && anyExpr(x.right, y => y.kind === "checkedUnwrap")) ||
-     (x.kind === "if" && (anyExpr(x.then, y => y.kind === "checkedUnwrap") || anyExpr(x.else, y => y.kind === "checkedUnwrap")))),
+    ((x.kind === "binop" && (x.op === "∧" || x.op === "∨") && anyExpr(x.right, needsDepProof)) ||
+     (x.kind === "if" && (anyExpr(x.then, needsDepProof) || anyExpr(x.else, needsDepProof)))),
   );
 }
 
@@ -300,12 +348,17 @@ function emitMethodCall(objTy: Ty, method: string, monadic: boolean, obj: string
   }
   // String methods
   if (tyKind === "string") {
-    _needsJSString = true;
     if (method === "indexOf") {
-      if (args.length !== 1) throw new Error("Lean string.indexOf does not support a position argument");
-      return `JSString.indexOf ${obj} ${args[0]}`;
+      if (args.length !== 1 && args.length !== 2) {
+        throw new Error(`Lean string.indexOf expects 1 or 2 arguments, got ${args.length}`);
+      }
+      _needsJSString = true;
+      return args.length === 1
+        ? `JSString.indexOf ${obj} ${args[0]}`
+        : `JSString.indexOfFrom ${obj} ${args[0]} ${args[1]}`;
     }
     if (method === "slice") {
+      _needsJSString = true;
       return args.length === 1
         ? `JSString.slice ${obj} ${args[0]} (${obj}.length : Int)`
         : `JSString.slice ${obj} ${args[0]} ${args[1]}`;
@@ -373,7 +426,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // like `match ... | .none => Type.some x` where elaboration can't infer).
       // Without type: emit `.name` (dotted form; works in pattern positions
       // and where the expected type is clear from context).
-      const head = e.type ? `${e.type}.${leanCtorName(e.name)}` : `.${leanCtorName(e.name)}`;
+      const head = e.type ? `${escapeName(e.type)}.${leanCtorName(e.name)}` : `.${leanCtorName(e.name)}`;
       if (!e.args || e.args.length === 0) return head;
       const args = e.args.map(a =>
         (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if") ? `(${emitExpr(a)})` : emitExpr(a)
@@ -449,7 +502,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
     case "lambda": {
       const params = e.params.length === 0
         ? (e.typedParams ? "(_ : Unit)" : "()")
-        : e.params.map(p => e.typedParams ? `(${p.name} : ${tyToLean(p.type)})` : p.name).join(" ");
+        : e.params.map(p => e.typedParams ? `(${escapeName(p.name)} : ${tyToLean(p.type)})` : escapeName(p.name)).join(" ");
       // Single return statement → expression lambda
       if (e.body.length === 1 && e.body[0].kind === "return") {
         return `(fun ${params} => ${emitExpr(e.body[0].value)})`;
@@ -458,26 +511,22 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       return `(fun ${params} => do\n${emitStmts(e.body, 2)})`;
     }
 
-    case "unop":
+    case "unop": {
       if (e.op === "¬") return _boolCtx ? `!(${emitExpr(e.expr)})` : `¬(${emitExpr(e.expr)})`;
       if (e.op !== "-") throw new Error(`Unsupported Lean unary operator: ${e.op}`);
-      return (e.expr.kind === "num" || e.expr.kind === "bigint")
-        ? `-${e.expr.value}` : `(-${emitExpr(e.expr)})`;
+      if (e.expr.kind === "num" || e.expr.kind === "bigint") return `-${e.expr.value}`;
+      const inner = emitExpr(e.expr);
+      const needsParen = e.expr.kind !== "var" && e.expr.kind !== "toInt" &&
+        e.expr.kind !== "field" && e.expr.kind !== "index" && e.expr.kind !== "match";
+      return needsParen ? `(-(${inner}))` : `(-${inner})`;
+    }
 
     case "binop": {
-      // Discriminator test against a constructor that carries fields:
-      // `x = .Ctor` → `(match x with | .Ctor .. => true | _ => false)`. A
-      // multi-field constructor is a function, not a value, so a bare
-      // `x = Type.Ctor` is ill-typed. The Bool result coerces to Prop in spec
-      // positions, mirroring how the backend already treats decidable atoms.
-      // Nullary constructors (enums) keep the cheap `DecidableEq` comparison.
-      if ((e.op === "=" || e.op === "≠") && e.right.kind === "constructor") {
-        const rhs = e.right; // capture the narrowed node so it survives into the closure below
-        const ctor = rhs.type ? _unionCtors.get(rhs.type)?.find(c => c.name === rhs.name) : undefined;
-        if (ctor && ctor.fields.length > 0) {
-          const [yes, no] = e.op === "=" ? ["true", "false"] : ["false", "true"];
-          return `(match ${emitExpr(e.left)} with | .${leanCtorName(rhs.name)} .. => ${yes} | _ => ${no})`;
-        }
+      const discriminator = matchDiscriminator(e);
+      if (discriminator) {
+        const [yes, no] = e.op === "=" ? ["true", "false"] : ["false", "true"];
+        const fields = discriminator.fields.length > 0 ? " .." : "";
+        return `(match ${emitExpr(e.left)} with | .${leanCtorName(discriminator.name)}${fields} => ${yes} | _ => ${no})`;
       }
       // `k in m` (map/set membership) → `m.contains k` in Lean. Dafny has
       // native `in`; Lean uses the method form for HashMap/HashSet.
@@ -497,7 +546,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // `checkedUnwrap` (`(x).get (by grind)`) in the right operand has no
       // hypothesis in context. Emit dependent `if _h : ...` when the RHS contains
       // a `checkedUnwrap` so Lean puts the presence guard in scope for `grind`.
-      if ((e.op === "∧" || e.op === "∨") && anyExpr(e.right, x => x.kind === "checkedUnwrap")) {
+      if ((e.op === "∧" || e.op === "∨") && anyExpr(e.right, needsDepProof)) {
         const l = emitExpr(e.left);
         const r = emitExpr(e.right);
         const condProp = isPropValued(e.left) ? l : `(${l}) = true`;
@@ -531,8 +580,8 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // `∀ (_hN : p), ...` so Lean puts each premise in local proof context.
       const wrapIff = (x: Expr) => x.kind === "binop" && x.op === "↔" ? `(${emitExpr(x)})` : undefined;
       const tailHasCU = (idx: number): boolean =>
-        anyExpr(e.conclusion, x => x.kind === "checkedUnwrap") ||
-        e.premises.slice(idx + 1).some(p => anyExpr(p, x => x.kind === "checkedUnwrap"));
+        anyExpr(e.conclusion, needsDepProof) ||
+        e.premises.slice(idx + 1).some(p => anyExpr(p, needsDepProof));
       let acc = wrapIff(e.conclusion) ?? emitExpr(e.conclusion);
       for (let i = e.premises.length - 1; i >= 0; i--) {
         const p = e.premises[i];
@@ -559,7 +608,8 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // the bare form, so its output is unaffected.)
       if (e.ctorOf) {
         const ctor = leanCtorName(e.fn);
-        return args.length ? `${e.ctorOf}.${ctor} ${args.join(" ")}` : `${e.ctorOf}.${ctor}`;
+        const base = escapeName(e.ctorOf);
+        return args.length ? `${base}.${ctor} ${args.join(" ")}` : `${base}.${ctor}`;
       }
       // Option constructors arrive Dafny-spelled from transform (`app "Some"`);
       // Lean core exports the lowercase forms as top-level names.
@@ -578,7 +628,8 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // which mathlib's `List.Perm` provides (reflexivity, symmetry,
       // `perm_append_comm`, and `Perm.count_eq` for the count-invariance payoff).
       if (e.fn === "Perm" && args.length === 2) return `(${args[0]}.toList).Perm (${args[1]}.toList)`;
-      return args.length ? `${e.fn} ${args.join(" ")}` : e.fn;
+      const fnName = escapeName(e.fn);
+      return args.length ? `${fnName} ${args.join(" ")}` : fnName;
     }
 
     case "field": {
@@ -588,7 +639,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // Other constructors fall to `default` — the source guards every such
       // access with a discriminator test, so that branch is never reached.
       if (e.fromUnion) {
-        const ctors = _unionCtors.get(e.fromUnion);
+        const ctors = _unionDecls.get(e.fromUnion)?.constructors;
         // Pin the owning ctor when given (field names repeat across variants
         // with distinct types or narrowed provenance); otherwise project the
         // field from every constructor carrying it with a common Lean type so
@@ -626,10 +677,13 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       return wrap ? `(${inner}).toNat` : `${inner}.toNat`;
     }
 
-    case "toInt": return `(Int.ofNat (${emitExpr(e.expr)}))`;
+    case "toInt": return `(${emitExpr(e.expr)} : Int)`;
 
     case "checkedUnwrap":
       return `((${emitExpr(e.expr)}).get (by grind))`;
+
+    case "checkedToNat":
+      return `(_root_.LemmaScript.checkedToNat (${emitExpr(e.expr)}))`;
 
     case "toReal":
       // A real value reached the Lean backend via coercion (e.g. number `/`).
@@ -652,8 +706,8 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       if (e.spread && e.fields.length === 0) {
         return emitExpr(e.spread);
       }
-      if (e.spread && e.ctorOf && _unionCtors.has(e.ctorOf)) {
-        const ctors = _unionCtors.get(e.ctorOf)!;
+      if (e.spread && e.ctorOf && _unionDecls.has(e.ctorOf)) {
+        const ctors = _unionDecls.get(e.ctorOf)!.constructors;
         const hasAllFields = (c: CtorInfo) => e.fields.every(f => c.fields.some(cf => cf.name === f.name));
         const targetCtors = (e.ctor ? ctors.filter(c => c.name === e.ctor) : ctors).filter(hasAllFields);
         if (targetCtors.length > 0) {
@@ -681,7 +735,8 @@ function emitExpr(e: Expr, parentPrec?: number): string {
               }
             });
             const patStr = pats.length > 0 ? `.${leanCtorName(c.name)} ${pats.join(" ")}` : `.${leanCtorName(c.name)}`;
-            const rhsStr = args.length > 0 ? `${e.ctorOf}.${leanCtorName(c.name)} ${args.join(" ")}` : `${e.ctorOf}.${leanCtorName(c.name)}`;
+            const base = escapeName(e.ctorOf!);
+            const rhsStr = args.length > 0 ? `${base}.${leanCtorName(c.name)} ${args.join(" ")}` : `${base}.${leanCtorName(c.name)}`;
             return `| ${patStr} => ${rhsStr}`;
           });
           const fallback = targetCtors.length < ctors.length ? " | _other => _other" : "";
@@ -694,7 +749,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
     }
 
     case "if": {
-      const hasCU = anyExpr(e.then, x => x.kind === "checkedUnwrap") || anyExpr(e.else, x => x.kind === "checkedUnwrap");
+      const hasCU = anyExpr(e.then, needsDepProof) || anyExpr(e.else, needsDepProof);
       if (hasCU) {
         const c = emitExpr(e.cond);
         const condProp = isPropValued(e.cond) ? c : `(${c}) = true`;
@@ -717,25 +772,29 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       return `(match ${scrut} with ${arms.join(" ")})`;
     }
 
-    case "forall": return `∀ ${e.var} : ${tyToLean(e.type)}, ${emitExpr(e.body)}`;
-    case "exists": return `∃ ${e.var} : ${tyToLean(e.type)}, ${emitExpr(e.body)}`;
+    case "forall": return `∀ ${escapeName(e.var)} : ${tyToLean(e.type)}, ${emitExpr(e.body)}`;
+    case "exists": return `∃ ${escapeName(e.var)} : ${tyToLean(e.type)}, ${emitExpr(e.body)}`;
 
-    case "let":
-      if (e.name.startsWith("_cmp")) {
-        return `(let ${e.name}${e.type ? ` : ${tyToLean(e.type)}` : ""} := ${emitExpr(e.value)}; ${emitExpr(e.body)})`;
+    case "let": {
+      const letName = escapeName(e.name);
+      if (e.name.startsWith("_cmp") || e.name.startsWith("_nullish")) {
+        return `(let ${letName}${e.type ? ` : ${tyToLean(e.type)}` : ""} := ${emitExpr(e.value)}; ${emitExpr(e.body)})`;
       }
-      return `let ${e.name}${e.type ? ` : ${tyToLean(e.type)}` : ""} := ${emitExpr(e.value)}\n${emitExpr(e.body)}`;
+      return `let ${letName}${e.type ? ` : ${tyToLean(e.type)}` : ""} := ${emitExpr(e.value)}\n${emitExpr(e.body)}`;
+    }
     default: throw new Error(`Unsupported Lean expression: ${(e as Expr).kind}`);
   }
 }
 
 /** True if the IR expression emits to a Prop-valued Lean term. `transformExpr`
  *  routes TS comparisons/logicals through `OP_MAP` (`===`→`=`, `&&`→`∧`, `!`→`¬`)
- *  so these top-level ops land in Prop. `in` stays Bool (emits `.contains`), and
- *  bare method calls / vars / field accesses remain at their declared type. */
+ *  so these top-level ops land in Prop. `in` stays Bool (emits `.contains`),
+ *  discriminator checks lower to a Bool `match`, and bare method calls / vars /
+ *  field accesses remain at their declared type. */
 function isPropValued(e: Expr): boolean {
   switch (e.kind) {
     case "binop":
+      if (matchDiscriminator(e)) return false;
       return ["=", "≠", "≥", "≤", ">", "<", "∧", "∨"].includes(e.op);
     case "unop":
       return e.op === "¬";
@@ -761,7 +820,7 @@ function emitStmts(stmts: Stmt[], indent: number): string {
     // so Lean keeps the negated guard in local proof context for `grind`.
     if (s.kind === "if" && s.else.length === 0 && rest.length > 0 && s.then.length > 0 &&
         ["return", "break", "continue"].includes(s.then[s.then.length - 1].kind) &&
-        anyExprInStmts(rest, x => x.kind === "checkedUnwrap")) {
+        anyExprInStmts(rest, needsDepProof)) {
       const c = emitExpr(s.cond);
       const condProp = isPropValued(s.cond) ? c : `(${c}) = true`;
       const h = freshName(`_h${_depIfCounter++}`);
@@ -778,14 +837,16 @@ function emitStmt(s: Stmt, indent: number): string {
   switch (s.kind) {
     case "let": {
       // `mut` lets always carry their type (assignments must re-elaborate at it).
-      // Immutable lets are ascribed only when the initializer is a `match` (the
-      // `??` / Option-unwrap lowerings): Velvet's WP elaboration runs *backwards*,
-      // so without the ascription the binding's type is a metavariable that a
-      // later use pins first — e.g. `lines.size ≤ maxLines` pins `maxLines : ℕ`
-      // and the ℤ-valued unwrap arms then fail to elaborate. Other initializer
-      // shapes determine their own type, and leaving them bare keeps previously
-      // generated (and proven) artifacts byte-stable.
-      const ascribe = s.mutable || s.value.kind === "match";
+      // Immutable lets are ascribed when the initializer is a `match` (the `??` /
+      // Option-unwrap lowerings: Velvet's WP elaboration runs backwards, so an
+      // un-ascribed metavariable can be pinned to ℕ before the ℤ arms elaborate),
+      // or when the declared type contains `nat` (directly or through a named
+      // `nat` alias, so `//@ type n nat` / `type Count = nat` is enforced rather
+      // than silently inferred as Int, #429). Other shapes stay bare to keep
+      // previously generated artifacts byte-stable.
+      const resolveAliasTy = (name: string): Ty | undefined =>
+        _typeAliases.get(name) ?? _typeAliases.get(name.includes("<") ? name.slice(0, name.indexOf("<")) : name);
+      const ascribe = s.mutable || s.value.kind === "match" || containsNat(s.type, resolveAliasTy);
       const ty = ascribe && s.type.kind !== "unknown" ? ` : ${tyToLean(s.type)}` : "";
       return `${pad}let ${s.mutable ? "mut " : ""}${escapeName(s.name)}${ty} := ${emitExpr(s.value)}`;
     }
@@ -808,7 +869,7 @@ function emitStmt(s: Stmt, indent: number): string {
       return `${pad}assertGadget (${wrapped})`;
     }
     case "bind": return `${pad}${escapeName(s.target)} ← ${emitExpr(s.value)}`;
-    case "let-bind": return `${pad}let ${s.name} ← ${emitExpr(s.value)}`;
+    case "let-bind": return `${pad}let ${escapeName(s.name)} ← ${emitExpr(s.value)}`;
     case "return": return `${pad}return ${emitExpr(s.value)}`;
     case "break": return `${pad}break`;
     case "continue": return `${pad}continue`;
@@ -816,8 +877,8 @@ function emitStmt(s: Stmt, indent: number): string {
     case "if": {
       const emitBlock = (stmts: Stmt[], ind: number): string =>
         stmts.length === 0 ? `${"  ".repeat(ind)}pure ()` : emitStmts(stmts, ind);
-      const hasCU = anyExprInStmts(s.then, x => x.kind === "checkedUnwrap") ||
-        anyExprInStmts(s.else, x => x.kind === "checkedUnwrap");
+      const hasCU = anyExprInStmts(s.then, needsDepProof) ||
+        anyExprInStmts(s.else, needsDepProof);
       const condText = hasCU
         ? (() => {
           const c = emitExpr(s.cond);
@@ -845,7 +906,7 @@ function emitStmt(s: Stmt, indent: number): string {
         const someArm = s.arms.find(a => a.pattern.kind === "ctor" && a.pattern.ctor === "some");
         const noneArm = s.arms.find(a => a.pattern.kind === "ctor" && a.pattern.ctor === "none");
         if (someArm && noneArm) {
-          const boundVar = patternBinders(someArm.pattern)[0]; // ".some x" ⇒ "x"
+          const boundVar = escapeName(patternBinders(someArm.pattern)[0]); // ".some x" ⇒ "x"
           const hName = freshName(`h_${scrut.replace(/[^a-zA-Z0-9_]/g, "_")}`);
           const lines = [
             `${pad}if ${hName} : (${scrut}).isSome = true then`,
@@ -919,29 +980,25 @@ function emitStmt(s: Stmt, indent: number): string {
 
 /** Collect every function/variable name an IR tree references (stripping any
  *  `Pure.` qualifier), via a generic walk over `app`/`var` nodes. */
-function collectRefNames(node: unknown, into: Set<string>): void {
-  if (node === null || typeof node !== "object") return;
-  if (Array.isArray(node)) { for (const x of node) collectRefNames(x, into); return; }
+function collectRefNames(node: unknown, into = new Set<string>()): Set<string> {
+  if (node === null || typeof node !== "object") return into;
+  if (Array.isArray(node)) { for (const x of node) collectRefNames(x, into); return into; }
   const n = node as { kind?: string; fn?: unknown; name?: unknown };
   if (n.kind === "app" && typeof n.fn === "string") into.add(n.fn.replace(/^Pure\./, ""));
   if (n.kind === "var" && typeof n.name === "string") into.add(n.name.replace(/^Pure\./, ""));
   for (const k of Object.keys(node)) collectRefNames((node as Record<string, unknown>)[k], into);
+  return into;
 }
 
 /** Lean requires definition-before-use: order sibling decls so one that
- *  references another is emitted after it. Cycles are left in place (they would
- *  need a `mutual` block). Bails to the original order if any decl is unnamed. */
-function orderDeclsByDeps(decls: Decl[]): Decl[] {
-  const named = decls.filter((d): d is Decl & { name: string } => typeof (d as { name?: unknown }).name === "string");
-  if (named.length !== decls.length) return decls;
-  const names = new Set(named.map(d => d.name));
-  const byName = new Map(named.map(d => [d.name, d]));
+ *  references another is emitted after it. Cycles and duplicate names are left
+ *  in place so Lean can report them. */
+function orderDeclsByDeps(decls: Decl[], refsOf: (d: Decl) => Iterable<string>): Decl[] {
+  const byName = new Map(decls.map(d => [d.name, d]));
+  if (byName.size !== decls.length) return decls;
   const deps = new Map<string, string[]>();
-  for (const d of named) {
-    const refs = new Set<string>();
-    collectRefNames(d, refs);
-    refs.delete(d.name);
-    deps.set(d.name, [...refs].filter(r => names.has(r)));
+  for (const d of decls) {
+    deps.set(d.name, [...refsOf(d)].filter(r => r !== d.name && byName.has(r)));
   }
   const sorted: Decl[] = [];
   const done = new Set<string>();
@@ -955,38 +1012,39 @@ function orderDeclsByDeps(decls: Decl[]): Decl[] {
     const def = byName.get(name);
     if (def) sorted.push(def);
   };
-  for (const d of named) visit(d.name);
+  for (const d of decls) visit(d.name);
   return sorted;
 }
 
 function emitDecl(d: Decl): string {
   switch (d.kind) {
     case "inductive": {
-      const lines = [`inductive ${d.name} where`];
+      const indName = escapeName(d.name);
+      const lines = [`inductive ${indName} where`];
       for (const c of d.constructors) {
         if (c.fields.length === 0) {
-          lines.push(`  | ${leanCtorName(c.name)} : ${d.name}`);
+          lines.push(`  | ${leanCtorName(c.name)} : ${indName}`);
         } else {
           const params = c.fields.map(f => `(${escapeName(f.name)} : ${tyToLean(f.type)})`).join(" ");
-          lines.push(`  | ${leanCtorName(c.name)} ${params} : ${d.name}`);
+          lines.push(`  | ${leanCtorName(c.name)} ${params} : ${indName}`);
         }
       }
       return lines.join("\n") + emitDeriving(d.name, d.deriving);
     }
 
     case "structure": {
-      const lines = [`structure ${d.name} where`];
+      const lines = [`structure ${escapeName(d.name)} where`];
       for (const f of d.fields) lines.push(`  ${escapeName(f.name)} : ${tyToLean(f.type)}`);
       return lines.join("\n") + emitDeriving(d.name, d.deriving);
     }
 
     case "type-alias": {
-      return `abbrev ${d.name} := ${tyToLean(d.target)}`;
+      return `abbrev ${escapeName(d.name)} := ${tyToLean(d.target)}`;
     }
 
     case "opaque-type": {
       // Abstract type — no definition. Never constructed or destructured.
-      return `opaque ${d.name} : Type`;
+      return `opaque ${escapeName(d.name)} : Type`;
     }
 
     case "def": {
@@ -1001,7 +1059,7 @@ function emitDecl(d: Decl): string {
       _boolCtx = tyToLean(d.returnType) === "Bool" && needsBoolConnectives(d.body);
       const body = emitPureExpr(d.body, 1);
       _boolCtx = prevBoolCtx;
-      let out = `def ${d.name} ${params} : ${tyToLean(d.returnType)} :=\n${body}`;
+      let out = `def ${escapeName(d.name)} ${params} : ${tyToLean(d.returnType)} :=\n${body}`;
       // A `//@ decreases` on a pure function marks it recursive and names its
       // termination measure — emit it as Lean's `termination_by`. This is
       // required when the recursion is on `arr.slice(...)` (→ `Array.extract`,
@@ -1030,7 +1088,7 @@ function emitDecl(d: Decl): string {
         usesNameInDecl(d.requires, d.ensures, d.body, n));
       _invariantIndex = 0;
       _rangeIndex = 0;
-      const lines = [`method ${d.name} ${params} returns (${_resultName} : ${tyToLean(d.returnType)})`];
+      const lines = [`method ${escapeName(d.name)} ${params} returns (${_resultName} : ${tyToLean(d.returnType)})`];
       d.requires.forEach((r, i) => lines.push(`  requires require_${i + 1}: (${emitExpr(r)} : Prop)`));
       d.ensures.forEach((e, i) => lines.push(`  ensures ensures_${i + 1}: (${emitExpr(e)} : Prop)`));
       lines.push("  do");
@@ -1041,9 +1099,10 @@ function emitDecl(d: Decl): string {
     }
 
     case "namespace": {
-      const lines = [`namespace ${d.name}`];
-      for (const inner of orderDeclsByDeps(d.decls)) lines.push("", emitDecl(inner));
-      lines.push("", `end ${d.name}`);
+      const nsName = escapeName(d.name);
+      const lines = [`namespace ${nsName}`];
+      for (const inner of orderDeclsByDeps(d.decls, d => collectRefNames(d))) lines.push("", emitDecl(inner));
+      lines.push("", `end ${nsName}`);
       return lines.join("\n");
     }
 
@@ -1064,7 +1123,7 @@ function emitDecl(d: Decl): string {
       // only to the type being inhabited). Any `requires`/`ensures` the source
       // carried become a characterizing `axiom`; `\result` was already replaced
       // by the call expression in the transform, so ensures reference `name args`.
-      const tp = d.typeParams.length > 0 ? ` {${d.typeParams.join(" ")} : Type}` : "";
+      const tp = d.typeParams.length > 0 ? ` {${d.typeParams.map(escapeName).join(" ")} : Type}` : "";
       const params = d.params.map(p => `(${escapeName(p.name)} : ${tyToLean(p.type)})`).join(" ");
       const sig = `opaque ${escapeName(d.name)}${tp}${params ? ` ${params}` : ""} : ${tyToLean(d.returnType)}`;
       if (d.requires.length === 0 && d.ensures.length === 0) return sig;
@@ -1075,7 +1134,7 @@ function emitDecl(d: Decl): string {
       const hyps = d.requires.map(e => `(${emitExpr(e)})`);
       const concl = d.ensures.map(e => `(${emitExpr(e)})`).join(" ∧ ");
       const axBody = [...hyps, concl].join(" → ");
-      const axiom = `@[grind] axiom ${escapeName(d.name)}_spec${params ? ` ${params}` : ""} : ${axBody}`;
+      const axiom = `@[grind] axiom ${escapeName(`${d.name}_spec`)}${params ? ` ${params}` : ""} : ${axBody}`;
       return `${sig}\n${axiom}`;
     }
   }
@@ -1086,7 +1145,7 @@ function emitPureExpr(e: Expr, indent: number): string {
   const pad = "  ".repeat(indent);
   switch (e.kind) {
     case "if": {
-      const hasCU = anyExpr(e.then, x => x.kind === "checkedUnwrap") || anyExpr(e.else, x => x.kind === "checkedUnwrap");
+      const hasCU = anyExpr(e.then, needsDepProof) || anyExpr(e.else, needsDepProof);
       if (hasCU) {
         const c = emitExpr(e.cond);
         const condProp = isPropValued(e.cond) ? c : `(${c}) = true`;
@@ -1104,7 +1163,7 @@ function emitPureExpr(e: Expr, indent: number): string {
       return lines.join("\n");
     }
     case "let":
-      return `${pad}let ${e.name}${e.type ? ` : ${tyToLean(e.type)}` : ""} := ${emitExpr(e.value)}\n${emitPureExpr(e.body, indent)}`;
+      return `${pad}let ${escapeName(e.name)}${e.type ? ` : ${tyToLean(e.type)}` : ""} := ${emitExpr(e.value)}\n${emitPureExpr(e.body, indent)}`;
     default:
       return `${pad}${emitExpr(e)}`;
   }
@@ -1116,10 +1175,13 @@ function emitPureExpr(e: Expr, indent: number): string {
  *  (not between types and def — the def file reads the types file's registries). */
 export function resetLeanModule(): void {
   _resultName = "res";
-  _unionCtors.clear();
+  _invariantIndex = 0;
+  _rangeIndex = 0;
+  _unionDecls.clear();
   _opaqueNames.clear();
   _opaqueNames.add("Unknown");
   _typeRefs.clear();
+  _typeAliases.clear();
   _taintedTypes.clear();
   _needsJSString = false;
   _needsNullish = false;
@@ -1129,6 +1191,9 @@ export function resetLeanModule(): void {
   _boolCtx = false;
 }
 
+const isTypeDecl = (d: Decl): boolean =>
+  d.kind === "inductive" || d.kind === "structure" || d.kind === "type-alias" || d.kind === "opaque-type";
+
 export function emitLeanFile(file: Module): string {
   _needsJSString = false;
   _needsNullish = false;
@@ -1136,8 +1201,12 @@ export function emitLeanFile(file: Module): string {
   _depIfCounter = 0;
   registerInductives(file.decls);
   // Emit declarations first so _needsJSString / _needsNullish / _needsUnknown are set
+  const decls = [
+    ...orderDeclsByDeps(file.decls.filter(isTypeDecl), d => _typeRefs.get(d.name) ?? []),
+    ...file.decls.filter(d => !isTypeDecl(d)),
+  ];
   const declLines: string[] = [];
-  for (const decl of file.decls) {
+  for (const decl of decls) {
     declLines.push("");
     declLines.push(emitDecl(decl));
   }
