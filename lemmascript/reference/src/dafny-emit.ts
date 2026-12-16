@@ -3,7 +3,8 @@
  */
 
 import type { Expr, Stmt, Decl, FnDef, FnDefByMethod, Module, MatchPattern } from "./ir.js";
-import { decimalNumberLiteral, exactIntegerLiteral, usesName, usesNameInDecl, usesNameInStmts } from "./ir.js";
+import { anyExpr, anyExprInStmts, bindsNameInStmts, capturesResult, decimalNumberLiteral, exactIntegerLiteral, usesName, usesNameInStmts } from "./ir.js";
+import { replaceVar } from "./transform.js";
 import type { Ty } from "./typedir.js";
 import { optAbsent } from "./typedir.js";
 import { freshNameWhere, userNames } from "./names.js";
@@ -204,24 +205,80 @@ function paramList(params: { name: string; type: Ty }[]): string {
   return params.map(p => `${escapeName(p.name)}: ${tyToDafny(p.type)}`).join(", ");
 }
 
+/** Resolve the bare Dafny datatype constructor name emitted for a non-spread
+ *  record literal, matching the lookup in `emitExpr`. */
+function resolveRecordCtorName(e: Extract<Expr, { kind: "record" }>): string | undefined {
+  let ctorName: string | undefined;
+  if (e.fields.length > 0) {
+    const fieldNames = new Set(e.fields.map(f => f.name));
+    const matches: string[] = [];
+    for (const [name, fields] of _structureDecls) {
+      if (fields.length >= e.fields.length && fields.every(f => fieldNames.has(f.name) || f.type.kind === "optional" || f.type.kind === "nullish")) {
+        matches.push(name);
+      }
+    }
+    // When several datatypes share this field-name set (e.g. Event vs
+    // SparseEvent), disambiguate by the resolved record type carried from
+    // transform; otherwise take the sole structural match.
+    if (e.ctor && matches.includes(e.ctor)) ctorName = e.ctor;
+    else if (matches.length > 0) ctorName = matches[0];
+    if (!ctorName) ctorName = _recordCtors.get(e.fields[0].name);
+  }
+  if (!ctorName && e.ctor && _structureDecls.has(e.ctor)) ctorName = e.ctor;
+  return ctorName;
+}
+
+/** Emit the head of a constructor application: qualify with `ctorOf.` whenever
+ *  two datatypes share the variant name or the emitted spelling is already
+ *  claimed in the user namespace (e.g. a local named `error` alongside
+ *  `{ kind: "error", error }`); otherwise emit the bare constructor name. */
+function ctorAppHead(fn: string, ctorOf: string): string {
+  const ctor = dafnyCtorName(fn);
+  return _ambiguousCtors.has(fn) || isEmittedUserName(ctor) ? `${ctorOf}.${ctor}` : ctor;
+}
+
+/** True when IR node `x` emits a bare Dafny value identifier spelled `name`
+ *  (variable, unqualified call/constructor, or bare record constructor). */
+function refsDafnyValueNode(x: Expr, name: string): boolean {
+  return (x.kind === "var" && x.name !== "\\result" && escapeName(x.name) === name) ||
+    (x.kind === "app" && (x.ctorOf ? ctorAppHead(x.fn, x.ctorOf) : escapeName(x.fn)) === name) ||
+    (x.kind === "constructor" && qualifyCtor(x.name, x.type) === name) ||
+    (x.kind === "record" && !x.spread && resolveRecordCtorName(x) === name);
+}
+
+/** Choose a fresh Dafny result binder (`res`, `res'`, …) for a method or pure
+ *  function with inline `ensures`, setting `_resultName` so `\result` resolves
+ *  to it. Checks only scopes where the result binder is actually in scope in
+ *  Dafny: parameters, `ensures` (where `\result` lives), and any imperative
+ *  body (`method` / `by method`), so unrelated `res` identifiers (an unused
+ *  record type, a pure function's own `requires`/body, etc.) stay unprimed. */
+function chooseResultBinder(
+  params: { name: string; type: Ty }[],
+  scope?: { ensures: Expr[]; body?: Stmt[] },
+): string {
+  const taken = (n: string): boolean =>
+    params.some(p => escapeName(p.name) === n) ||
+    (scope !== undefined && (
+      scope.ensures.some(e => anyExpr(e, x => refsDafnyValueNode(x, n)) || capturesResult(e, n)) ||
+      (scope.body !== undefined && (
+        anyExprInStmts(scope.body, x => refsDafnyValueNode(x, n)) ||
+        bindsNameInStmts(scope.body, n)
+      ))
+    ));
+  const resName = freshNameWhere("res", taken);
+  _resultName = resName;
+  return resName;
+}
+
 /** Format a method signature header, normally omitting `returns` for void
  *  methods. A body-less impure extern opts into a Unit out-parameter so the
  *  shared method-call lifting can bind its call like any other expression. */
 function methodHeader(prefix: string, params: { name: string; type: Ty }[], returnType: Ty,
-                      scope?: { requires: Expr[]; ensures: Expr[]; body: Stmt[] },
+                      scope?: { ensures: Expr[]; body: Stmt[] },
                       includeVoidReturn = false): string {
   const sig = `${prefix}(${paramList(params)})`;
   if (returnType.kind === "void" && !includeVoidReturn) return sig;
-  // The out-parameter is `res` by default, but a param (an Express handler's
-  // `(req, res)`), body local, or callee named `res` would shadow it. Check only
-  // *this method's own* signature and body — `res` is common module-wide (fields,
-  // unrelated params), so a module-wide check would prime spuriously. The primed
-  // name is recorded so `\result` references resolve to it.
-  const taken = (n: string): boolean =>
-    params.some(p => escapeName(p.name) === n) ||
-    (scope !== undefined && usesNameInDecl(scope.requires, scope.ensures, scope.body, n));
-  const resName = freshNameWhere("res", taken);
-  _resultName = resName;
+  const resName = chooseResultBinder(params, scope);
   return `${sig} returns (${resName}: ${tyToDafny(returnType)})`;
 }
 
@@ -736,17 +793,7 @@ function emitExpr(e: Expr): string {
       // A constructor application must spell the name the same way the
       // datatype declaration does — `dafnyCtorName`, not `escapeName`, since
       // tags come from source strings ("spec-pure") that escapeName leaves alone.
-      if (e.ctorOf) {
-        const ctor = dafnyCtorName(e.fn);
-        // A source local may have the same name as a discriminated-union
-        // variant (`const error = ...; return { kind: "error", error }`).
-        // The bare `error(error)` is then parsed as a call through the local.
-        // Qualify whenever the emitted constructor spelling is already claimed
-        // in the user namespace, as well as when two datatypes share it.
-        return _ambiguousCtors.has(e.fn) || isEmittedUserName(ctor)
-          ? `${e.ctorOf}.${ctor}(${args.join(", ")})`
-          : `${ctor}(${args.join(", ")})`;
-      }
+      if (e.ctorOf) return `${ctorAppHead(e.fn, e.ctorOf)}(${args.join(", ")})`;
       return `${escapeName(e.fn)}(${args.join(", ")})`;
     }
 
@@ -807,23 +854,7 @@ function emitExpr(e: Expr): string {
         return `${emitExpr(e.spread)}.(${updates.join(", ")})`;
       }
       // Match constructor by field names — prefer exact match over first-field heuristic
-      let ctorName: string | undefined;
-      if (e.fields.length > 0) {
-        const fieldNames = new Set(e.fields.map(f => f.name));
-        const matches: string[] = [];
-        for (const [name, fields] of _structureDecls) {
-          if (fields.length >= e.fields.length && fields.every(f => fieldNames.has(f.name) || f.type.kind === "optional" || f.type.kind === "nullish")) {
-            matches.push(name);
-          }
-        }
-        // When several datatypes share this field-name set (e.g. Event vs
-        // SparseEvent), disambiguate by the resolved record type carried from
-        // transform; otherwise take the sole structural match.
-        if (e.ctor && matches.includes(e.ctor)) ctorName = e.ctor;
-        else if (matches.length > 0) ctorName = matches[0];
-        if (!ctorName) ctorName = _recordCtors.get(e.fields[0].name);
-      }
-      if (!ctorName && e.ctor && _structureDecls.has(e.ctor)) ctorName = e.ctor;
+      const ctorName = resolveRecordCtorName(e);
       if (ctorName) {
         const structFields = _structureDecls.get(ctorName);
         // Always reorder by struct field name — TS object literal order ≠ Dafny
@@ -990,12 +1021,13 @@ function emitEnsuresLemma(d: FnDef | FnDefByMethod): string[] {
   if (d.ensures.length === 0) return [];
   // Strip constraints like (==) from type params — ghost lemmas don't need them
   const lemmaTP = d.typeParams.length > 0 ? `<${d.typeParams.map(t => t.replace(/\(.*\)/, "")).join(", ")}>` : "";
+  const fnCall: Expr = { kind: "app", fn: d.name, args: d.params.map(p => ({ kind: "var" as const, name: p.name })) };
   const lines = [
     "",
     `lemma ${escapeGeneratedName(`${d.name}${ENSURES_LEMMA_SUFFIX}`)}${lemmaTP}(${paramList(d.params)})`,
   ];
   for (const r of d.requires) lines.push(`  requires ${emitExpr(r)}`);
-  for (const e of d.ensures) lines.push(`  ensures ${emitExpr(e)}`);
+  for (const e of d.ensures) lines.push(`  ensures ${emitExpr(replaceVar(e, "\\result", fnCall))}`);
   lines.push(`{`);
   lines.push(`}`);
   return lines;
@@ -1049,19 +1081,31 @@ function emitDecl(d: Decl): string {
 
     case "def": {
       const tp = d.typeParams.length > 0 ? `<${d.typeParams.join(", ")}>` : "";
-      const lines = [`function ${escapeName(d.name)}${tp}(${paramList(d.params)}): ${tyToDafny(d.returnType)}`];
+      const inlineEnsures = (d.pureEnsures ?? _pureEnsures) === "inline";
+      const hasInlineEnsures = inlineEnsures && d.ensures.length > 0;
+      let ret = tyToDafny(d.returnType);
+      if (hasInlineEnsures) {
+        const resName = chooseResultBinder(d.params, { ensures: d.ensures });
+        ret = `(${resName}: ${ret})`;
+      }
+      const lines = [`function ${escapeName(d.name)}${tp}(${paramList(d.params)}): ${ret}`];
       for (const r of d.requires) lines.push(`  requires ${emitExpr(r)}`);
+      if (hasInlineEnsures) for (const e of d.ensures) lines.push(`  ensures ${emitExpr(e)}`);
       if (d.decreases) lines.push(`  decreases ${emitExpr(d.decreases)}`);
       lines.push(`{`);
       lines.push(emitPureExpr(d.body, 1));
       lines.push(`}`);
-      lines.push(...emitEnsuresLemma(d));
+      if (!inlineEnsures) lines.push(...emitEnsuresLemma(d));
       return lines.join("\n");
     }
 
     case "def-by-method": {
       const tp = d.typeParams.length > 0 ? `<${d.typeParams.join(", ")}>` : "";
-      const signature = `${tp}(${paramList(d.params)}): ${tyToDafny(d.returnType)}`;
+      const inlineEnsures = (d.pureEnsures ?? _pureEnsures) === "inline";
+      const hasInlineEnsures = inlineEnsures && d.ensures.length > 0;
+      const paramsStr = paramList(d.params);
+      const retTyStr = tyToDafny(d.returnType);
+      const specSignature = `${tp}(${paramsStr}): ${retTyStr}`;
       const requires = d.requires.map(r => `  requires ${emitExpr(r)}`);
       // The functional specification is the proof author's to write: a bodyless
       // `<name>_fun_spec` stub, which the .dfy completes by adding a body after its
@@ -1069,10 +1113,17 @@ function emitDecl(d: Decl): string {
       // function body would not), and the proof adds lines instead of editing
       // between generated braces.
       const spec = escapeGeneratedName(`${d.name}${SPEC_FUNCTION_SUFFIX}`);
+      let fnRet = retTyStr;
+      if (hasInlineEnsures) {
+        const resName = chooseResultBinder(d.params, { ensures: d.ensures, body: d.methodBody });
+        fnRet = `(${resName}: ${retTyStr})`;
+      }
+      const fnSignature = `${tp}(${paramsStr}): ${fnRet}`;
       const lines = [
-        `function ${spec}${signature}`, ...requires, "",
-        `function ${escapeName(d.name)}${signature}`, ...requires,
+        `function ${spec}${specSignature}`, ...requires, "",
+        `function ${escapeName(d.name)}${fnSignature}`, ...requires,
       ];
+      if (hasInlineEnsures) for (const e of d.ensures) lines.push(`  ensures ${emitExpr(e)}`);
       if (d.decreases) lines.push(`  decreases ${emitExpr(d.decreases)}`);
       lines.push(`{`);
       lines.push(`  ${spec}(${d.params.map(p => escapeName(p.name)).join(", ")})`);
@@ -1080,7 +1131,7 @@ function emitDecl(d: Decl): string {
       lines.push(`by method {`);
       lines.push(emitStmts(d.methodBody, 1));
       lines.push(`}`);
-      lines.push(...emitEnsuresLemma(d));
+      if (!inlineEnsures) lines.push(...emitEnsuresLemma(d));
       return lines.join("\n");
     }
 
@@ -1206,6 +1257,9 @@ let _dafnyLibrary: LscOptions["dafny-library"] = DEFAULT_OPTIONS["dafny-library"
 // The selected model controls literals, character helpers, and verifier flags.
 let _stringSemantics: LscOptions["string-semantics"] = DEFAULT_OPTIONS["string-semantics"];
 function isUtf16(): boolean { return _stringSemantics === "javascript-utf16"; }
+
+// Default placement of //@ ensures on locally defined pure functions.
+let _pureEnsures: LscOptions["pure-ensures"] = DEFAULT_OPTIONS["pure-ensures"];
 
 /**
  * The names of the functions, predicates, lemmas and methods declared in Dafny
@@ -1348,6 +1402,7 @@ export function emitDafnyFile(
   _useSafeSlice = options["safe-slice"];
   _stringSemantics = options["string-semantics"];
   _dafnyLibrary = options["dafny-library"];
+  _pureEnsures = options["pure-ensures"];
   resetDafnyNameCache();
   buildRecordCtorMap(file.decls);
   _neededPreambles.clear();
