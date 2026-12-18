@@ -1,11 +1,13 @@
 # LemmaScript — Implementation Specification
 
-**Version:** 0.6.22
+**Version:** 0.6.23
 **Date:** December 2026
 
 Backend-specific details:
 - [SPEC_LEAN.md](SPEC_LEAN.md) — Lean backend (Velvet 2, four-file scheme, proof workflow)
 - [SPEC_DAFNY.md](SPEC_DAFNY.md) — Dafny backend (two-file scheme, regen workflow)
+
+For modeling assumptions and trust boundaries, see [MODEL.md](MODEL.md).
 
 ---
 
